@@ -3,6 +3,7 @@
 ## Scope & hard rules
 
 - My username is `minhh-nguyen`
+- You can only edit the `src/user.rs`, you are not allow to edit other files
 - The entire submission is **`src/user.rs`** (single file uploaded). Put all code/helpers there; do not edit `src/table.rs`, `src/query.rs`, or `src/main.rs` (needed locally, not uploaded).
 - `Cargo.toml`: Rust 2024, **std only, no dependencies**. Do not add crates.
 - Must compile for the competition: `cargo build --release --target wasm32-wasip2`. The local machine may need `rustup target add wasm32-wasip2` first. Release build must succeed before finishing.
