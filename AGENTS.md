@@ -15,6 +15,7 @@
 - Official evaluation runs build and estimate in **separate processes**: only the 16 KiB statistics survive. No global/static carryover, no shared state. `estimate` must be a pure read of `statistics` + `query` (driver hands it a frozen copy).
 - Table has exactly **5 columns** (`table.columns[0..5]`, `&[u32]` equal length). Any column can be filter (`c`), group (`g`), or sum (`s`), and one column can serve multiple roles. Statistics must work for all role assignments.
 - Serialize integers explicitly (e.g. `to_le_bytes`/`from_le_bytes`); respect the 16384-byte budget.
+- Code must be compiled successfully in `WASM` before submit.
 
 ## Workloads & scoring
 
