@@ -3,10 +3,20 @@ use std::collections::HashMap;
 use crate::query::Query;
 use crate::table::{NUM_COLUMNS, Table};
 
+// Header: rows (u32), unique flags, num_lines, num_levels (both 0 = no HAVING data), then one
+// u16 length per block. The blocks follow in the order of their lengths: the filter/group mark
+// blocks, then the HAVING line, group-size and line-code blocks.
 const UNIQUE_FLAGS: usize = 4;
-const BLOCK_LENGTHS: usize = UNIQUE_FLAGS + NUM_COLUMNS;
+const NUM_LINES_AT: usize = UNIQUE_FLAGS + NUM_COLUMNS;
+const NUM_LEVELS_AT: usize = NUM_LINES_AT + 1;
+const BLOCK_LENGTHS: usize = NUM_LEVELS_AT + 1;
 const NUM_BLOCKS: usize = NUM_COLUMNS + NUM_COLUMNS * NUM_COLUMNS;
-const HEADER_LEN: usize = BLOCK_LENGTHS + 2 * NUM_BLOCKS;
+const NUM_HAVING_BLOCKS: usize =
+    NUM_COLUMNS + NUM_COLUMNS * NUM_COLUMNS + NUM_COLUMNS * NUM_COLUMNS * NUM_COLUMNS;
+const HEADER_LEN: usize = BLOCK_LENGTHS + 2 * (NUM_BLOCKS + NUM_HAVING_BLOCKS);
+
+/// Grid sizes (lines, levels) of the HAVING data, finest first.
+const SHAPES: [(usize, usize); 7] = [(8, 12), (6, 12), (6, 10), (6, 8), (5, 8), (4, 8), (3, 4)];
 
 /// Builds the 16 kB statistics for all five columns and their filter/group pairs.
 /// Encodes mark blocks for the sorted columns and group-maxima arrays, shrinking the ratio until they fit.
@@ -53,15 +63,16 @@ pub fn build_statistics(table: &Table, statistics: &mut [u8]) {
             break;
         }
         ratio = 1.0 + (ratio - 1.0) * 1.1;
-    };
+    }
 
     if debug {
         for index in 0..NUM_COLUMNS {
             eprintln!("column {index}: #marks = {}", all_marks[index].len());
             check_marks(&arrays[index], &all_marks[index]);
         }
-        check_having(table);
-        check_split_encoding(table);
+        // Two configurations, so a hard-coded 8 or 12 somewhere shows up as a mismatch.
+        check_split_encoding(table, NUM_LINES, NUM_LEVELS);
+        check_split_encoding(table, 6, 10);
         eprintln!("split encoding: round trip ok");
     }
 
@@ -69,6 +80,28 @@ pub fn build_statistics(table: &Table, statistics: &mut [u8]) {
         statistics[UNIQUE_FLAGS + index] = unique[index] as u8;
     }
 
+    // Filter and group come first; HAVING gets the finest grid that fits into what is left.
+    let used: usize = blocks.iter().map(|block| block.len()).sum();
+    let remaining = statistics.len() - HEADER_LEN - used;
+    let chosen = SHAPES.iter().find_map(|&(num_lines, num_levels)| {
+        let having = encode_having_blocks(table, num_lines, num_levels);
+        let bytes: usize = having.iter().map(|block| block.len()).sum();
+        (bytes <= remaining).then_some((num_lines, num_levels, having, bytes))
+    });
+    if let Some((num_lines, num_levels, having, bytes)) = chosen {
+        statistics[NUM_LINES_AT] = num_lines as u8;
+        statistics[NUM_LEVELS_AT] = num_levels as u8;
+        blocks.extend(having);
+        if debug {
+            eprintln!("having grid {num_lines} x {num_levels}: {bytes} of {remaining} bytes");
+            // The misses and the score are those of the grid that is actually stored.
+            check_having(table, num_lines, num_levels);
+        }
+    } else if debug {
+        eprintln!("having grid: none fits into {remaining} bytes");
+    }
+
+    // Without HAVING data its block lengths stay 0 (the buffer starts zeroed).
     let mut offset = HEADER_LEN;
     for (index, block) in blocks.iter().enumerate() {
         let length_at = BLOCK_LENGTHS + 2 * index;
@@ -76,6 +109,35 @@ pub fn build_statistics(table: &Table, statistics: &mut [u8]) {
         statistics[offset..offset + block.len()].copy_from_slice(block);
         offset += block.len();
     }
+}
+
+/// All HAVING blocks of one grid size: a line block per filter column, a group-size block per
+/// (filter, group), then a code block per (filter, group, sum).
+fn encode_having_blocks(table: &Table, num_lines: usize, num_levels: usize) -> Vec<Vec<u8>> {
+    let lines: Vec<Vec<Option<u32>>> = table
+        .columns
+        .iter()
+        .map(|column| {
+            let mut sorted = column.to_vec();
+            sorted.sort_unstable();
+            line_positions(&sorted, num_lines)
+        })
+        .collect();
+
+    let mut blocks: Vec<Vec<u8>> = lines.iter().map(|lines| encode_lines(lines)).collect();
+    for (filter, lines) in table.columns.iter().zip(&lines) {
+        for group in table.columns.iter() {
+            blocks.push(encode_group_sizes(filter, group, lines));
+        }
+    }
+    for (filter, lines) in table.columns.iter().zip(&lines) {
+        for group in table.columns.iter() {
+            for sum in table.columns.iter() {
+                blocks.push(encode_line_codes(filter, group, sum, lines, num_levels));
+            }
+        }
+    }
+    blocks
 }
 
 /// Appends a u32 to the buffer as a base-128 varint to save bytes.
@@ -176,7 +238,7 @@ fn check_marks(sorted: &[u32], marks: &[(u32, (u32, u32))]) {
 
 /// Checks HAVING bounds over sampled row-derived filter and group-sum thresholds.
 /// Reports missed bounds and the mean query score across all column-role combinations.
-fn check_having(table: &Table) {
+fn check_having(table: &Table, num_lines: usize, num_levels: usize) {
     let mut violations = 0;
     let mut score_sum = 0.0;
     let mut cases = 0;
@@ -192,7 +254,7 @@ fn check_having(table: &Table) {
                 let mut sorted_filter = filter.to_vec();
                 sorted_filter.sort_unstable();
 
-                let lines = line_positions(&sorted_filter);
+                let lines = line_positions(&sorted_filter, num_lines);
                 let mut xs = filter.to_vec();
                 xs.sort_unstable();
                 xs.dedup();
@@ -203,7 +265,7 @@ fn check_having(table: &Table) {
                 for &line in &lines {
                     let sums = group_sums(filter, group, sum, line);
                     sizes.push(sums.len());
-                    levels.push(pick_levels(&sums, NUM_LEVELS));
+                    levels.push(pick_levels(&sums, num_levels));
                 }
 
                 for &x in xs.iter().step_by(step) {
@@ -236,7 +298,7 @@ fn check_having(table: &Table) {
     } else {
         50.0 * score_sum / cases as f64
     };
-    eprintln!("having: violations = {violations}, score = {score:.2}");
+    eprintln!("having {num_lines} x {num_levels}: violations = {violations}, score = {score:.2}");
 }
 
 /// Evaluates the bounds of marks against the true counts for a set of x values.
@@ -264,29 +326,77 @@ fn measure(sorted: &[u32], marks: &[(u32, (u32, u32))], xs: &[u32]) -> (usize, f
 pub fn estimate(statistics: &[u8], query: &Query) -> (u64, u64) {
     let f = query.filter_column;
     let g = query.group_column;
-    let block_index = if statistics[UNIQUE_FLAGS + g] == 1 {
+    let block_index: usize = if statistics[UNIQUE_FLAGS + g] == 1 {
         f
     } else {
         NUM_COLUMNS + f * NUM_COLUMNS + g
     };
 
+    let marks = decode_marks(block_at(statistics, block_index));
+    // Bounds on the number of groups that survive the filter, before HAVING.
+    let (l, u) = bounds_from_marks(&marks, query.filter_constant);
+    let (l, u) = (l as u64, u as u64);
+
+    // Sums are positive, so y = 0 keeps every surviving group.
+    if query.having_constant == 0 {
+        return (l, u);
+    }
+    if statistics[NUM_LINES_AT] == 0 {
+        return (0, u);
+    }
+
+    let (lower, upper) = having_from_statistics(statistics, query);
+    // HAVING only removes groups, so `u` is an upper bound here too.
+    (lower, upper.min(u))
+}
+
+/// Block indices of the HAVING data, in the order `encode_having_blocks` writes them.
+fn line_block_index(f: usize) -> usize {
+    NUM_BLOCKS + f
+}
+
+fn size_block_index(f: usize, g: usize) -> usize {
+    NUM_BLOCKS + NUM_COLUMNS + f * NUM_COLUMNS + g
+}
+
+fn code_block_index(f: usize, g: usize, s: usize) -> usize {
+    NUM_BLOCKS + NUM_COLUMNS + NUM_COLUMNS * NUM_COLUMNS + (f * NUM_COLUMNS + g) * NUM_COLUMNS + s
+}
+
+/// Decodes the HAVING data of the query's (filter, group, sum) columns and bounds the answer.
+fn having_from_statistics(statistics: &[u8], query: &Query) -> (u64, u64) {
+    let (f, g, s) = (query.filter_column, query.group_column, query.sum_column);
+    let num_levels = statistics[NUM_LEVELS_AT] as usize;
+
+    let lines = decode_lines(block_at(statistics, line_block_index(f)));
+    // Duplicate lines were dropped, so count the decoded ones rather than trust num_lines.
+    let sizes = decode_group_sizes(block_at(statistics, size_block_index(f, g)), lines.len());
+    let levels = decode_line_codes(
+        block_at(statistics, code_block_index(f, g, s)),
+        &sizes,
+        num_levels,
+    );
+
+    having_bounds(
+        &lines,
+        &levels,
+        &sizes,
+        query.filter_constant,
+        query.having_constant,
+    )
+}
+
+/// Process a block at `block_idx` in the `estimate(statistics: &[u8], query: &Query)`
+fn block_at(statistics: &[u8], block_idx: usize) -> &[u8] {
     let mut offset = HEADER_LEN;
     let mut block = &statistics[0..0];
-    for index in 0..=block_index {
+    for index in 0..=block_idx {
         let length_at = BLOCK_LENGTHS + 2 * index;
         let length = u16::from_le_bytes(statistics[length_at..length_at + 2].try_into().unwrap());
         block = &statistics[offset..offset + length as usize];
         offset += length as usize;
     }
-
-    let marks = decode_marks(block);
-    let (l, u) = bounds_from_marks(&marks, query.filter_constant);
-
-    if query.having_constant == 0 {
-        (l as u64, u as u64)
-    } else {
-        (0, u as u64)
-    }
+    block
 }
 
 /// Counts how many entries of a sorted slice are strictly greater than x.
@@ -396,14 +506,14 @@ const NUM_LEVELS: usize = 12;
 
 /// Produces the x thresholds ("lines") of the having grid, strictly increasing.
 /// None keeps all rows, Some(x) keeps rows with c > x at ranks n/8..7n/8 of the filter column.
-fn line_positions(sorted_filter: &[u32]) -> Vec<Option<u32>> {
+fn line_positions(sorted_filter: &[u32], num_lines: usize) -> Vec<Option<u32>> {
     let n = sorted_filter.len();
     let mut lines = vec![None];
     if n == 0 {
         return lines;
     }
-    for i in 1..NUM_LINES {
-        let value = sorted_filter[n * i / NUM_LINES];
+    for i in 1..num_lines {
+        let value = sorted_filter[n * i / num_lines];
         if lines.last() != Some(&Some(value)) {
             lines.push(Some(value));
         }
@@ -593,12 +703,12 @@ fn decode_line_codes(
 
 /// Debug check: encodes and decodes lines, group sizes and line codes for all (f, g, s) triples.
 /// Asserts that round-trip results match direct computation for every line.
-fn check_split_encoding(table: &Table) {
+fn check_split_encoding(table: &Table, num_lines: usize, num_levels: usize) {
     for filter_column in 0..NUM_COLUMNS {
         let filter = table.columns[filter_column];
         let mut sorted_filter = filter.to_vec();
         sorted_filter.sort_unstable();
-        let lines = line_positions(&sorted_filter);
+        let lines = line_positions(&sorted_filter, num_lines);
         assert_eq!(decode_lines(&encode_lines(&lines)), lines, "lines mismatch");
 
         for group_column in 0..NUM_COLUMNS {
@@ -611,8 +721,8 @@ fn check_split_encoding(table: &Table) {
                 let sizes = decode_group_sizes(&sizes_enc, lines.len());
 
                 // Encode and decode line codes
-                let codes_enc = encode_line_codes(filter, group, sum, &lines, NUM_LEVELS);
-                let levels = decode_line_codes(&codes_enc, &sizes, NUM_LEVELS);
+                let codes_enc = encode_line_codes(filter, group, sum, &lines, num_levels);
+                let levels = decode_line_codes(&codes_enc, &sizes, num_levels);
 
                 // Direct computation for comparison
                 let mut expected_sizes = Vec::with_capacity(lines.len());
@@ -620,7 +730,7 @@ fn check_split_encoding(table: &Table) {
                 for &line in &lines {
                     let sums = group_sums(filter, group, sum, line);
                     expected_sizes.push(sums.len());
-                    expected_levels.push(pick_levels(&sums, NUM_LEVELS));
+                    expected_levels.push(pick_levels(&sums, num_levels));
                 }
 
                 assert_eq!(sizes, expected_sizes, "group sizes mismatch");
