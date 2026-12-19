@@ -1,0 +1,977 @@
+<!doctype html>
+<html lang="vi">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width,initial-scale=1" />
+        <title>Bản đồ user.rs</title>
+        <meta
+            name="claude:search"
+            content="Visual code map of a Rust file, user.rs, that compresses a five-column table into 16 KB and answers GROUP BY HAVING count queries with bounds. Shows function flow diagrams, the byte layout, and an interactive example with sliders for x and y. In Vietnamese."
+        />
+        <link
+            rel="stylesheet"
+            href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;800&family=JetBrains+Mono:wght@500;700&display=swap"
+        />
+        <style>
+            :root {
+                color-scheme: light dark;
+                --bg: light-dark(#fff, #101418);
+                --ink: light-dark(#101418, #eef1f3);
+                --dim: light-dark(#566069, #a3aeb7);
+                --line: light-dark(#cfd5da, #39434c);
+                --f: #8fd0e6;
+                --g: #ffd84a;
+                --h: #ff9b7d;
+                --on: #101418;
+                --soft: light-dark(#f2f4f5, #1a2026);
+            }
+            :root[data-theme="light"] {
+                color-scheme: light;
+            }
+            :root[data-theme="dark"] {
+                color-scheme: dark;
+            }
+            * {
+                box-sizing: border-box;
+                min-width: 0;
+            }
+            body {
+                margin: 0;
+                background: var(--bg);
+                color: var(--ink);
+                font:
+                    16px/1.55 Manrope,
+                    system-ui,
+                    sans-serif;
+                overflow-x: clip;
+            }
+            section,
+            header {
+                max-width: 1272px;
+                margin: auto;
+                padding: 28px 16px;
+            }
+            h1 {
+                font-size: clamp(30px, 4.5vw, 46px);
+                line-height: 1.08;
+                font-weight: 800;
+                margin: 0 0 10px;
+                text-wrap: balance;
+            }
+            h2 {
+                font-size: clamp(22px, 2.6vw, 30px);
+                line-height: 1.15;
+                font-weight: 800;
+                margin: 0 0 6px;
+            }
+            h3 {
+                font-size: 18px;
+                margin: 0 0 4px;
+            }
+            p {
+                max-width: 70ch;
+                margin: 0 0 14px;
+            }
+            code,
+            .m {
+                font-family: "JetBrains Mono", ui-monospace, monospace;
+                font-size: 0.9em;
+            }
+            code {
+                overflow-wrap: anywhere;
+            }
+            .scroll {
+                overflow-x: auto;
+            }
+            figure {
+                margin: 0;
+            }
+            figcaption {
+                color: var(--dim);
+                font-size: 15px;
+                max-width: 80ch;
+                margin-top: 8px;
+            }
+            svg {
+                display: block;
+                width: 100%;
+                height: auto;
+            }
+            svg text {
+                font-family: "JetBrains Mono", ui-monospace, monospace;
+                font-size: 13px;
+                fill: var(--ink);
+            }
+            svg .s {
+                font-family: Manrope, sans-serif;
+                fill: var(--dim);
+            }
+            svg .o {
+                fill: var(--on);
+            }
+            svg .os {
+                fill: var(--on);
+                font-family: Manrope, sans-serif;
+            }
+            .k {
+                padding: 1px 8px;
+                border-radius: 4px;
+                color: var(--on);
+                font-weight: 600;
+                white-space: nowrap;
+            }
+            .kf {
+                background: var(--f);
+            }
+            .kg {
+                background: var(--g);
+            }
+            .kh {
+                background: var(--h);
+            }
+            .kn {
+                background: var(--soft);
+                color: var(--ink);
+            }
+            .bar {
+                display: flex;
+                min-width: 860px;
+                height: 92px;
+            }
+            .bar div {
+                padding: 10px;
+                border-right: 2px solid var(--bg);
+                font-size: 13px;
+                line-height: 1.35;
+            }
+            .bar b {
+                display: block;
+                font-size: 15px;
+            }
+            .ctl {
+                position: sticky;
+                top: 0;
+                z-index: 2;
+                background: var(--ink);
+                color: var(--bg);
+            }
+            .ctl > div {
+                max-width: 1272px;
+                margin: auto;
+                padding: 8px 16px;
+                display: flex;
+                flex-wrap: wrap;
+                gap: 4px 28px;
+                align-items: center;
+            }
+            .ctl label {
+                display: flex;
+                align-items: center;
+                gap: 10px;
+                flex: 1 1 220px;
+                min-height: 44px;
+            }
+            .ctl input {
+                flex: 1;
+                height: 44px;
+                accent-color: var(--g);
+            }
+            .ctl output {
+                font-weight: 700;
+                min-width: 2ch;
+            }
+            input:focus-visible {
+                outline: 3px solid var(--g);
+            }
+            .two {
+                display: grid;
+                grid-template-columns: repeat(
+                    auto-fit,
+                    minmax(min(100%, 420px), 1fr)
+                );
+                gap: 32px;
+            }
+            table {
+                border-collapse: collapse;
+                font-size: 15px;
+            }
+            td,
+            th {
+                padding: 7px 12px;
+                text-align: left;
+                border-bottom: 1px solid var(--line);
+                vertical-align: top;
+            }
+            th {
+                font-weight: 600;
+                color: var(--dim);
+            }
+            .t td,
+            .t th {
+                text-align: center;
+                padding: 5px 12px;
+            }
+            .off {
+                opacity: 0.3;
+            }
+            .cells {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 6px;
+                margin: 8px 0;
+            }
+            .cells div {
+                width: 62px;
+                border: 2px solid var(--line);
+                border-radius: 6px;
+                text-align: center;
+                padding: 6px 2px;
+                font-size: 13px;
+                line-height: 1.3;
+            }
+            .cells b {
+                display: block;
+                font-size: 17px;
+            }
+            .cells .in {
+                background: var(--soft);
+                border-color: var(--ink);
+            }
+            .cells .U {
+                background: var(--f);
+                color: var(--on);
+            }
+            .cells .L {
+                background: var(--g);
+                color: var(--on);
+            }
+            .U {
+                background: var(--f);
+                color: var(--on);
+            }
+            .L {
+                background: var(--g);
+                color: var(--on);
+            }
+            .res {
+                font-size: 19px;
+                font-weight: 600;
+                margin: 10px 0 0;
+            }
+            @media (max-width: 600px) {
+                .w {
+                    width: 100%;
+                    font-size: 14px;
+                }
+                .w td,
+                .w th {
+                    padding: 7px 5px;
+                }
+                .t td,
+                .t th {
+                    padding: 5px 7px;
+                }
+                .cells div {
+                    width: 54px;
+                }
+            }
+        </style>
+    </head>
+    <body>
+        <header>
+            <h1>
+                user.rs nén bảng vào 16 KB, rồi trả lời query chỉ từ 16 KB đó
+            </h1>
+            <p>
+                Đọc hình từ trái sang phải. Nửa trái chạy một lần trong
+                <code>build_statistics</code>. Nửa phải chạy cho mỗi query trong
+                <code>estimate</code>, lúc đó không còn bảng gốc.
+            </p>
+            <figure>
+                <div class="scroll">
+                    <svg
+                        id="map"
+                        viewBox="0 0 1250 500"
+                        style="min-width: 1000px"
+                        role="img"
+                        aria-label="Luồng function từ bảng qua buffer 16 KB tới kết quả l, u"
+                    ></svg>
+                </div>
+                <figcaption>
+                    Màu là loại dữ liệu: <span class="k kf">filter</span>
+                    <span class="k kg">group</span>
+                    <span class="k kh">having</span>. Mỗi hàm
+                    <code>encode_*</code> có một hàm <code>decode_*</code> đọc
+                    lại đúng dữ liệu đó.
+                </figcaption>
+            </figure>
+        </header>
+
+        <section>
+            <h2>
+                build_statistics: filter và group lấy chỗ trước, having dùng
+                phần còn lại
+            </h2>
+            <figure>
+                <div class="scroll">
+                    <svg
+                        id="flow"
+                        viewBox="0 0 1250 250"
+                        style="min-width: 1000px"
+                        role="img"
+                        aria-label="Năm bước của build_statistics với hai vòng lặp"
+                    ></svg>
+                </div>
+                <figcaption>
+                    Vòng lặp thứ nhất làm mốc thưa dần. Vòng lặp thứ hai thử 7
+                    cỡ lưới trong <code>SHAPES</code>, từ mịn đến thô. Nếu không
+                    cỡ nào vừa, <code>num_lines = 0</code> và query having chỉ
+                    còn bound <code>(0, u)</code>.
+                </figcaption>
+            </figure>
+        </section>
+
+        <section>
+            <h2>16 KB được chia thành 185 block</h2>
+            <div class="scroll">
+                <div class="bar">
+                    <div class="kn" style="flex: 1.5">
+                        <b>Header</b>381 byte<br />n, cờ unique, cỡ lưới, 185 độ
+                        dài
+                    </div>
+                    <div class="U" style="flex: 1">
+                        <b>0–4</b>mốc của mỗi cột f
+                    </div>
+                    <div class="L" style="flex: 1.5">
+                        <b>5–29</b>mốc của mỗi cặp (f, g)
+                    </div>
+                    <div class="kh" style="flex: 1; color: var(--on)">
+                        <b>30–34</b>line của mỗi f
+                    </div>
+                    <div class="kh" style="flex: 1.2; color: var(--on)">
+                        <b>35–59</b>số group mỗi line, theo (f, g)
+                    </div>
+                    <div class="kh" style="flex: 3; color: var(--on)">
+                        <b>60–184</b>mã SUM, theo (f, g, s): 125 block, mỗi
+                        level 1 byte
+                    </div>
+                </div>
+            </div>
+            <p style="color: var(--dim); font-size: 15px; margin-top: 8px">
+                Độ rộng trong hình không theo tỉ lệ.
+                <code>block_at(i)</code> cộng độ dài các block trước i để tìm vị
+                trí. f, g, s là cột filter, group và sum.
+            </p>
+        </section>
+
+        <div class="ctl">
+            <div>
+                <label for="x"
+                    >x = <output id="ox" class="m"></output
+                    ><input
+                        id="x"
+                        type="range"
+                        min="0"
+                        max="22"
+                        value="7" /></label
+                ><label for="y"
+                    >y = <output id="oy" class="m"></output
+                    ><input id="y" type="range" min="0" max="10" value="3"
+                /></label>
+            </div>
+        </div>
+
+        <section>
+            <h2>Kéo x và y để xem từng function chọn dữ liệu nào</h2>
+            <p>
+                Bảng ví dụ có 8 row. Query:
+                <code
+                    >SELECT g FROM t WHERE c &gt; <span class="vx"></span> GROUP
+                    BY g HAVING SUM(s) &gt; <span class="vy"></span></code
+                >. Row mờ là row bị filter loại.
+            </p>
+            <div class="two">
+                <table class="t m" id="tb"></table>
+                <div>
+                    <h3>Đáp án thật</h3>
+                    <div id="truth"></div>
+                </div>
+            </div>
+        </section>
+
+        <section>
+            <div class="two">
+                <div>
+                    <h2>Filter: bounds_from_marks</h2>
+                    <p>Cột c đã sắp xếp. Ô viền đậm là phần tử &gt; x.</p>
+                    <div class="cells" id="fs"></div>
+                    <p>
+                        Giả sử chỉ lưu 4 mốc
+                        <code>(value, số phần tử &gt; value)</code>:
+                    </p>
+                    <div class="cells" id="fm"></div>
+                    <p class="res" id="fr"></p>
+                </div>
+                <div>
+                    <h2>Group: cùng hàm đó, trên group_maxima</h2>
+                    <p>
+                        Một group còn lại đúng khi c lớn nhất của nó &gt; x. Mỗi
+                        ô là một group.
+                    </p>
+                    <div class="cells" id="gs"></div>
+                    <p>Mốc của mảng này:</p>
+                    <div class="cells" id="gm"></div>
+                    <p class="res" id="gr"></p>
+                </div>
+            </div>
+            <p style="color: var(--dim); font-size: 15px; margin-top: 14px">
+                <span class="k U">u</span> lấy từ mốc ngay dưới x.
+                <span class="k L">l</span> lấy từ mốc ngay trên x, cộng 1, vì
+                chính value của mốc đó cũng &gt; x. Nếu x trúng mốc thì l = u.
+            </p>
+        </section>
+
+        <section>
+            <h2>
+                Having: line_sums dựng lưới, having_bounds đọc hai line quanh x
+            </h2>
+            <p>
+                Ví dụ dùng lưới 4 line × 3 level; code thật thử từ 8 × 12. Mỗi
+                line là một ngưỡng c cố định. <code>line_sums</code> đi từ line
+                chặt nhất lên <code>None</code>, mỗi lần chỉ cộng thêm các row
+                mới.
+            </p>
+            <div class="scroll">
+                <table class="m" id="hv" style="min-width: 720px"></table>
+            </div>
+            <div id="hr"></div>
+            <p style="color: var(--dim); font-size: 15px; margin-top: 10px">
+                Số trong ngoặc vuông là level được lưu; số mờ không được lưu. Ví
+                dụ dùng SUM chính xác. Code thật làm tròn mỗi SUM thành 1 byte,
+                nên khoảng có thể rộng hơn.
+            </p>
+        </section>
+
+        <section>
+            <h2>Một SUM thành 1 byte: encode_sum, decode_lo, decode_hi</h2>
+            <figure>
+                <div class="scroll">
+                    <svg
+                        id="log"
+                        viewBox="0 0 1250 170"
+                        style="min-width: 860px"
+                        role="img"
+                        aria-label="SUM được ánh xạ lên thang log rồi giải mã thành một khoảng chứa giá trị thật"
+                    ></svg>
+                </div>
+                <figcaption>
+                    Sau khi giải mã, ta không biết đúng SUM mà chỉ biết nó nằm
+                    trong [lo, hi]. <code>line_bounds</code> dùng
+                    <code>lo &gt; y</code> để chứng minh group đạt, và
+                    <code>hi ≤ y</code> để chứng minh group không đạt.
+                </figcaption>
+            </figure>
+        </section>
+
+        <section>
+            <h2>estimate: ba lối ra</h2>
+            <figure>
+                <div class="scroll">
+                    <svg
+                        id="est"
+                        viewBox="0 0 1250 210"
+                        style="min-width: 1000px"
+                        role="img"
+                        aria-label="Các nhánh quyết định trong estimate"
+                    ></svg>
+                </div>
+                <figcaption>
+                    Khi cột g là unique, mỗi group là một row, nên đọc thẳng
+                    block filter f.
+                </figcaption>
+            </figure>
+        </section>
+
+        <section style="padding-bottom: 60px">
+            <h2>Muốn optimize thì sửa ở đâu</h2>
+            <table class="w">
+                <thead>
+                    <tr>
+                        <th>Khoảng rộng vì</th>
+                        <th>Function quyết định</th>
+                        <th>Hiện tại</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td>
+                            <span class="k kf">filter</span>
+                            <span class="k kg">group</span> Hai mốc cách xa nhau
+                        </td>
+                        <td><code>mark_counts</code></td>
+                        <td>Cách nhau khoảng 2%, thưa hơn nếu không vừa</td>
+                    </tr>
+                    <tr>
+                        <td>
+                            <span class="k kh">having</span> x nằm giữa hai line
+                        </td>
+                        <td><code>line_positions</code></td>
+                        <td>
+                            Line chia đều theo số row. Với x lớn hơn line cuối,
+                            l luôn là 0
+                        </td>
+                    </tr>
+                    <tr>
+                        <td>
+                            <span class="k kh">having</span> y nằm giữa hai
+                            level
+                        </td>
+                        <td><code>level_positions</code></td>
+                        <td>Level chia đều theo thứ hạng SUM</td>
+                    </tr>
+                    <tr>
+                        <td><span class="k kh">having</span> Lưới quá thô</td>
+                        <td><code>SHAPES</code></td>
+                        <td>Cả 125 bộ (f, g, s) dùng chung một cỡ</td>
+                    </tr>
+                    <tr>
+                        <td><span class="k kh">having</span> Tốn byte</td>
+                        <td><code>encode_line_codes</code></td>
+                        <td>Mỗi level đúng 1 byte, chưa nén thêm</td>
+                    </tr>
+                </tbody>
+            </table>
+            <p style="margin-top: 16px">
+                Sửa vị trí line hay level chỉ cần sửa một hàm, vì encoder và
+                decoder dùng chung <code>level_positions</code>, còn giá trị
+                line được lưu trong block. Nếu đổi định dạng byte thì phải sửa
+                cả cặp <code>encode_*</code> và <code>decode_*</code>.
+            </p>
+        </section>
+        <script>
+            {
+                const $ = (i) => document.getElementById(i),
+                    C = {
+                        f: "var(--f)",
+                        g: "var(--g)",
+                        h: "var(--h)",
+                        n: "var(--soft)",
+                    };
+                const def = (id) =>
+                    `<defs><marker id="${id}" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8z" fill="var(--ink)"/></marker></defs>`;
+                const box = (x, y, w, h, c, t, s = []) => {
+                    const n = 1 + s.length,
+                        y0 = y + h / 2 - (n - 1) * 8.5 + 4.5,
+                        o = c != "n";
+                    return (
+                        `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="6" fill="${C[c]}" stroke="${o ? "none" : "var(--line)"}"/><text x="${x + w / 2}" y="${y0}" text-anchor="middle" font-weight="700" class="${o ? "o" : ""}">${t}</text>` +
+                        s
+                            .map(
+                                (v, i) =>
+                                    `<text x="${x + w / 2}" y="${y0 + 17 * (i + 1)}" text-anchor="middle" class="${o ? "os" : "s"}">${v}</text>`,
+                            )
+                            .join("")
+                    );
+                };
+                const ar = (d, m) =>
+                    `<path d="${d}" fill="none" stroke="var(--ink)" stroke-width="1.5" marker-end="url(#${m})"/>`;
+                const tx = (x, y, t, a = "middle", c = "s") =>
+                    `<text x="${x}" y="${y}" text-anchor="${a}" class="${c}">${t}</text>`;
+                {
+                    const H = (y, ...p) =>
+                        p.map(([a, b]) => ar(`M${a} ${y}H${b}`, "a")).join("");
+                    $("map").innerHTML =
+                        def("a") +
+                        tx(320, 22, "build_statistics, chạy một lần") +
+                        tx(720, 22, "16 384 byte") +
+                        tx(1010, 22, "estimate, chạy mỗi query") +
+                        `<rect x="655" y="36" width="130" height="450" rx="8" fill="none" stroke="var(--ink)" stroke-width="2"/>` +
+                        box(6, 50, 88, 422, "n", "Table", ["5 cột u32"]) +
+                        box(120, 50, 155, 56, "f", "sort_unstable", [
+                            "mỗi cột",
+                        ]) +
+                        box(300, 50, 155, 56, "f", "build_marks", [
+                            "chọn mốc",
+                        ]) +
+                        box(480, 50, 155, 56, "f", "encode_marks", [
+                            "delta + varint",
+                        ]) +
+                        box(667, 50, 106, 56, "f", "0–4") +
+                        box(120, 140, 155, 56, "g", "number_groups", [
+                            "g thành 0, 1, 2…",
+                        ]) +
+                        box(300, 140, 155, 56, "g", "group_maxima", [
+                            "c lớn nhất / group",
+                        ]) +
+                        box(480, 140, 155, 56, "g", "build_marks", [
+                            "rồi encode_marks",
+                        ]) +
+                        box(667, 140, 106, 56, "g", "5–29") +
+                        box(120, 240, 155, 56, "h", "line_positions", [
+                            "chọn ngưỡng x",
+                        ]) +
+                        box(480, 240, 155, 56, "h", "encode_lines") +
+                        box(667, 240, 106, 56, "h", "30–34") +
+                        box(300, 328, 155, 56, "h", "groups_per_line", [
+                            "đếm group",
+                        ]) +
+                        box(480, 328, 155, 56, "h", "encode_group_sizes") +
+                        box(667, 328, 106, 56, "h", "35–59") +
+                        box(120, 416, 155, 56, "h", "rows_by_line", [
+                            "chia row theo line",
+                        ]) +
+                        box(300, 416, 155, 56, "h", "line_sums", [
+                            "SUM mỗi group",
+                        ]) +
+                        box(480, 416, 155, 56, "h", "encode_line_codes", [
+                            "level thành 1 byte",
+                        ]) +
+                        box(667, 416, 106, 56, "h", "60–184") +
+                        box(810, 50, 155, 146, "n", "decode_marks") +
+                        box(990, 50, 160, 146, "n", "bounds_from_marks", [
+                            "2 mốc quanh x",
+                        ]) +
+                        box(810, 240, 155, 56, "h", "decode_lines") +
+                        box(810, 328, 155, 56, "h", "decode_group_sizes") +
+                        box(810, 416, 155, 56, "h", "decode_line_codes") +
+                        box(990, 240, 160, 232, "h", "having_bounds", [
+                            "2 line quanh x,",
+                            "gọi line_bounds",
+                            "với y",
+                        ]) +
+                        box(1180, 50, 62, 422, "n", "(l, u)") +
+                        H(
+                            78,
+                            [94, 119],
+                            [275, 299],
+                            [455, 479],
+                            [635, 666],
+                            [773, 809],
+                            [965, 989],
+                            [1150, 1179],
+                        ) +
+                        H(
+                            168,
+                            [94, 119],
+                            [275, 299],
+                            [455, 479],
+                            [635, 666],
+                            [773, 809],
+                        ) +
+                        H(
+                            268,
+                            [94, 119],
+                            [275, 479],
+                            [635, 666],
+                            [773, 809],
+                            [965, 989],
+                            [1150, 1179],
+                        ) +
+                        H(356, [455, 479], [635, 666], [773, 809], [965, 989]) +
+                        H(
+                            444,
+                            [94, 119],
+                            [275, 299],
+                            [455, 479],
+                            [635, 666],
+                            [773, 809],
+                            [965, 989],
+                        ) +
+                        ar("M197 296V415", "a") +
+                        ar("M377 196V327", "a") +
+                        ar("M240 296V356H299", "a");
+                }
+                {
+                    $("flow").innerHTML =
+                        def("b") +
+                        box(6, 90, 200, 80, "f", "Sắp xếp 5 cột", [
+                            "và đánh dấu cột unique",
+                        ]) +
+                        box(250, 90, 200, 80, "g", "group_maxima", [
+                            "cho 25 cặp (f, g)",
+                        ]) +
+                        box(494, 90, 230, 80, "g", "build_marks + encode", [
+                            "30 block, ratio = 1.02",
+                        ]) +
+                        box(778, 90, 230, 80, "h", "encode_having_blocks", [
+                            "155 block, thử SHAPES",
+                        ]) +
+                        box(1060, 90, 184, 80, "n", "Ghi vào buffer", [
+                            "độ dài, rồi block",
+                        ]) +
+                        [
+                            [206, 249],
+                            [450, 493],
+                            [724, 777],
+                            [1008, 1059],
+                        ]
+                            .map(([a, b]) => ar(`M${a} 130H${b}`, "b"))
+                            .join("") +
+                        ar("M680 90V46H538V89", "b") +
+                        tx(609, 36, "Chưa vừa 16 KB: ratio lớn hơn") +
+                        ar("M964 90V46H822V89", "b") +
+                        tx(893, 36, "Chưa vừa phần còn lại: lưới thô hơn") +
+                        tx(
+                            893,
+                            200,
+                            "count_codes loại sớm cỡ chắc chắn quá lớn",
+                        );
+                }
+                {
+                    const X = (p) => 60 + p * 1130,
+                        lo = Math.log(2),
+                        hi = Math.log(1001),
+                        P = (v) => X((Math.log(v + 1) - lo) / (hi - lo)),
+                        a = P(30),
+                        b = P(50);
+                    $("log").innerHTML =
+                        `<rect x="${a}" y="62" width="${b - a}" height="36" fill="var(--h)"/><path d="M60 80H1190" stroke="var(--ink)" stroke-width="2"/>` +
+                        [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000]
+                            .map(
+                                (v) =>
+                                    `<path d="M${P(v)} 73V87" stroke="var(--ink)" stroke-width="2"/>` +
+                                    tx(
+                                        P(v),
+                                        118,
+                                        v == 1
+                                            ? "min = 1"
+                                            : v == 1000
+                                              ? "max = 1000"
+                                              : v,
+                                        "middle",
+                                        "",
+                                    ),
+                            )
+                            .join("") +
+                        `<circle cx="${P(38)}" cy="80" r="7" fill="var(--ink)"/>` +
+                        tx(P(38), 26, "SUM thật", "middle", "") +
+                        `<path d="M${P(38)} 34V70" stroke="var(--ink)"/>` +
+                        tx(a - 6, 56, "decode_lo", "end", "") +
+                        tx(b + 6, 56, "decode_hi", "start", "") +
+                        tx(
+                            625,
+                            152,
+                            "Thang log giữa min và max chung của mọi line. Code thật có 256 bước; hình phóng to một bước.",
+                        );
+                }
+                {
+                    $("est").innerHTML =
+                        def("c") +
+                        box(6, 30, 210, 64, "n", "bounds_from_marks", [
+                            "được (l, u) sau filter",
+                        ]) +
+                        box(290, 30, 150, 64, "n", "y = 0 ?") +
+                        box(540, 30, 190, 64, "n", "Có lưới having ?") +
+                        box(830, 30, 200, 64, "h", "having_bounds", [
+                            "được (lower, upper)",
+                        ]) +
+                        box(290, 146, 150, 50, "g", "(l, u)") +
+                        box(540, 146, 190, 50, "g", "(0, u)") +
+                        box(1080, 30, 164, 64, "g", "(lower,", [
+                            "min(upper, u))",
+                        ]) +
+                        [
+                            [216, 289],
+                            [440, 539],
+                            [730, 829],
+                            [1030, 1079],
+                        ]
+                            .map(([a, b]) => ar(`M${a} 62H${b}`, "c"))
+                            .join("") +
+                        ar("M365 94V145", "c") +
+                        ar("M635 94V145", "c") +
+                        tx(490, 54, "không") +
+                        tx(780, 54, "có") +
+                        tx(375, 124, "đúng", "start") +
+                        tx(645, 124, "không", "start");
+                }
+
+                const R = [
+                        [3, "A", 4],
+                        [12, "A", 2],
+                        [5, "B", 6],
+                        [8, "B", 1],
+                        [20, "C", 5],
+                        [5, "C", 3],
+                        [9, "D", 7],
+                        [15, "D", 2],
+                    ],
+                    num = (a, b) => a - b,
+                    cs = R.map((r) => r[0]).sort(num);
+                const mx = {};
+                R.forEach(([c, g]) => (mx[g] = Math.max(mx[g] || 0, c)));
+                const gs = Object.values(mx).sort(num);
+                const mk = (a, v) =>
+                        v.map((q) => [q, a.filter((z) => z > q).length]),
+                    FM = mk(cs, [3, 8, 15, 20]),
+                    GM = mk(gs, gs);
+                const part = (a, f) => {
+                    const i = a.findIndex((z) => !f(z));
+                    return i < 0 ? a.length : i;
+                };
+                const bm = (M, n, x) => {
+                    const i = part(M, (m) => m[0] <= x);
+                    if (!i) return { l: n, u: n, a: -1, b: -1 };
+                    if (M[i - 1][0] == x)
+                        return {
+                            l: M[i - 1][1],
+                            u: M[i - 1][1],
+                            a: i - 1,
+                            b: -1,
+                        };
+                    if (i == M.length)
+                        return { l: 0, u: M[i - 1][1], a: i - 1, b: -1 };
+                    return { l: M[i][1] + 1, u: M[i - 1][1], a: i - 1, b: i };
+                };
+                const sums = (x) => {
+                    const o = {};
+                    R.forEach(([c, g, s]) => {
+                        if (c > x) o[g] = (o[g] || 0) + s;
+                    });
+                    return o;
+                };
+                const LN = [-1, 5, 9, 15],
+                    S = LN.map((x) => Object.values(sums(x)).sort(num));
+                const lev = (m) => [
+                    ...new Set(
+                        [0, 1, 2].map((i) => Math.floor((i * (m - 1)) / 2)),
+                    ),
+                ];
+                const lb = (s, y) => {
+                    const m = s.length,
+                        p = lev(m),
+                        a = part(p, (r) => s[r] <= y);
+                    return [
+                        a < p.length ? m - p[a] : 0,
+                        a ? m - 1 - p[a - 1] : m,
+                    ];
+                };
+                const hb = (x, y) => {
+                    const i = part(LN, (v) => v <= x);
+                    if (LN[i - 1] == x) {
+                        const [l, u] = lb(S[i - 1], y);
+                        return { l, u, a: i - 1, b: i - 1 };
+                    }
+                    const u = lb(S[i - 1], y)[1];
+                    return i == LN.length
+                        ? { l: 0, u, a: i - 1, b: -1 }
+                        : { l: lb(S[i], y)[0], u, a: i - 1, b: i };
+                };
+                const all = (x, y) => {
+                    const g = bm(GM, 4, x);
+                    if (!y) return { l: g.l, u: g.u, a: -1, b: -1 };
+                    const h = hb(x, y);
+                    h.u = Math.min(h.u, g.u);
+                    return h;
+                };
+                window.check = () => {
+                    let bad = 0;
+                    for (let x = 0; x <= 22; x++)
+                        for (let y = 0; y <= 10; y++) {
+                            const t = Object.values(sums(x)).filter(
+                                    (v) => v > y,
+                                ).length,
+                                h = all(x, y),
+                                f = bm(FM, 8, x),
+                                g = bm(GM, 4, x),
+                                n = cs.filter((c) => c > x).length,
+                                k = gs.filter((c) => c > x).length;
+                            if (
+                                t < h.l ||
+                                t > h.u ||
+                                n < f.l ||
+                                n > f.u ||
+                                k < g.l ||
+                                k > g.u
+                            )
+                                bad++;
+                        }
+                    return bad;
+                };
+                const cells = (a, f) =>
+                        a
+                            .map(
+                                (v) =>
+                                    `<div class="m ${f(v)}"><b>${v}</b></div>`,
+                            )
+                            .join(""),
+                    marks = (M, r) =>
+                        M.map(
+                            ([v, c], i) =>
+                                `<div class="m ${i == r.a ? "U" : i == r.b ? "L" : ""}"><b>${v}</b>${c} lớn hơn</div>`,
+                        ).join("");
+                const draw = () => {
+                    const x = +$("x").value,
+                        y = +$("y").value;
+                    $("ox").textContent = x;
+                    $("oy").textContent = y;
+                    document
+                        .querySelectorAll(".vx")
+                        .forEach((e) => (e.textContent = x));
+                    document
+                        .querySelectorAll(".vy")
+                        .forEach((e) => (e.textContent = y));
+                    $("tb").innerHTML =
+                        "<tr><th>c</th><th>g</th><th>s</th></tr>" +
+                        R.map(
+                            (r) =>
+                                `<tr class="${r[0] > x ? "" : "off"}">${r.map((v) => `<td>${v}</td>`).join("")}</tr>`,
+                        ).join("");
+                    const o = Object.entries(sums(x)).sort(),
+                        t = o.filter((e) => e[1] > y).length;
+                    $("truth").innerHTML =
+                        (o
+                            .map(
+                                ([g, s]) =>
+                                    `<p class="m" style="margin:0 0 4px">Group ${g}: SUM = ${s} ${s > y ? "&gt;" : "≤"} ${y}, ${s > y ? "giữ" : "loại"}</p>`,
+                            )
+                            .join("") || "<p>Không còn row nào.</p>") +
+                        `<p class="res">${t} group</p>`;
+                    const f = bm(FM, 8, x),
+                        g = bm(GM, 4, x);
+                    $("fs").innerHTML = cells(cs, (v) => (v > x ? "in" : ""));
+                    $("gs").innerHTML = cells(gs, (v) => (v > x ? "in" : ""));
+                    $("fm").innerHTML = marks(FM, f);
+                    $("gm").innerHTML = marks(GM, g);
+                    $("fr").textContent =
+                        `Trả về [${f.l}, ${f.u}], đáp án thật ${cs.filter((c) => c > x).length} row`;
+                    $("gr").textContent =
+                        `Trả về [${g.l}, ${g.u}], đáp án thật ${gs.filter((c) => c > x).length} group`;
+                    const h = all(x, y);
+                    $("hv").innerHTML =
+                        "<tr><th>Line</th><th>Row cộng thêm (c)</th><th>SUM mỗi group, đã sắp xếp</th><th>Số group</th><th>Dùng cho</th></tr>" +
+                        LN.map((v, i) => {
+                            const p = lev(S[i].length),
+                                add = cs.filter(
+                                    (c) =>
+                                        c > v &&
+                                        !(i + 1 < LN.length && c > LN[i + 1]),
+                                ),
+                                A = h.a == i,
+                                B = h.b == i;
+                            return `<tr class="${A ? "U" : B ? "L" : ""}"><td>${v < 0 ? "None" : "c &gt; " + v}</td><td>${add.join(", ")}</td><td>${S[i].map((s, j) => (p.includes(j) ? `[${s}]` : `<span style="opacity:.5">${s}</span>`)).join(" ")}</td><td>${S[i].length}</td><td>${A && B ? "l và u" : A ? "u" : B ? "l" : ""}</td></tr>`;
+                        }).join("");
+                    $("hr").innerHTML =
+                        `<p class="res">Trả về [${h.l}, ${h.u}], đáp án thật ${t} group</p>` +
+                        (y
+                            ? ""
+                            : "<p>y = 0: SUM luôn dương nên <code>estimate</code> trả kết quả group, không đọc lưới.</p>");
+                };
+                $("x").oninput = $("y").oninput = draw;
+                draw();
+            }
+        </script>
+        <script type="module">
+            const h = self.claude?.hot,
+                $ = (i) => document.getElementById(i);
+            h?.snapshot?.(() => ({ x: $("x").value, y: $("y").value }));
+            h?.ready?.((d) => {
+                for (const i of ["x", "y"])
+                    if (d?.[i] != null) {
+                        $(i).value = d[i];
+                        $(i).dispatchEvent(new Event("input"));
+                    }
+            });
+        </script>
+    </body>
+</html>
