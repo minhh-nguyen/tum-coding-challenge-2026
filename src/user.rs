@@ -35,13 +35,24 @@ pub fn build_statistics(table: &Table, statistics: &mut [u8]) {
         arrays.push(sorted);
     }
 
-    for f in 0..NUM_COLUMNS {
-        for g in 0..NUM_COLUMNS {
-            if unique[g] {
-                arrays.push(Vec::new());
-            } else {
-                arrays.push(group_maxima(table.columns[f], table.columns[g]));
-            }
+    let groups: Vec<Groups> = table
+        .columns
+        .iter()
+        .zip(&arrays)
+        .map(|(column, sorted)| number_groups(column, sorted))
+        .collect();
+    let mut maxima: Vec<Vec<u32>> = Vec::with_capacity(NUM_COLUMNS * NUM_COLUMNS);
+    for filter in table.columns.iter() {
+        for group in &groups {
+            maxima.push(group_maxima(filter, group));
+        }
+    }
+    for (index, pair_maxima) in maxima.iter().enumerate() {
+        // Every group of a unique column is one row, so its filter block already has the answer.
+        if unique[index % NUM_COLUMNS] {
+            arrays.push(Vec::new());
+        } else {
+            arrays.push(pair_maxima.clone());
         }
     }
 
@@ -84,7 +95,15 @@ pub fn build_statistics(table: &Table, statistics: &mut [u8]) {
     let used: usize = blocks.iter().map(|block| block.len()).sum();
     let remaining = statistics.len() - HEADER_LEN - used;
     let chosen = SHAPES.iter().find_map(|&(num_lines, num_levels)| {
-        let having = encode_having_blocks(table, num_lines, num_levels);
+        let lines: Vec<Vec<Option<u32>>> = arrays[..NUM_COLUMNS]
+            .iter()
+            .map(|sorted| line_positions(sorted, num_lines))
+            .collect();
+        // Counting the codes is cheap, so skip a grid that cannot fit before computing its SUMs.
+        if count_codes(&lines, &maxima, num_levels) > remaining {
+            return None;
+        }
+        let having = encode_having_blocks(table, &groups, &maxima, &lines, num_levels);
         let bytes: usize = having.iter().map(|block| block.len()).sum();
         (bytes <= remaining).then_some((num_lines, num_levels, having, bytes))
     });
@@ -111,29 +130,35 @@ pub fn build_statistics(table: &Table, statistics: &mut [u8]) {
     }
 }
 
-/// All HAVING blocks of one grid size: a line block per filter column, a group-size block per
-/// (filter, group), then a code block per (filter, group, sum).
-fn encode_having_blocks(table: &Table, num_lines: usize, num_levels: usize) -> Vec<Vec<u8>> {
-    let lines: Vec<Vec<Option<u32>>> = table
-        .columns
-        .iter()
-        .map(|column| {
-            let mut sorted = column.to_vec();
-            sorted.sort_unstable();
-            line_positions(&sorted, num_lines)
-        })
-        .collect();
-
-    let mut blocks: Vec<Vec<u8>> = lines.iter().map(|lines| encode_lines(lines)).collect();
-    for (filter, lines) in table.columns.iter().zip(&lines) {
-        for group in table.columns.iter() {
-            blocks.push(encode_group_sizes(filter, group, lines));
+/// The number of level codes (one byte each) of one grid size, a lower bound of its total bytes.
+fn count_codes(lines: &[Vec<Option<u32>>], maxima: &[Vec<u32>], num_levels: usize) -> usize {
+    let mut codes = 0;
+    for (index, pair_maxima) in maxima.iter().enumerate() {
+        for size in groups_per_line(pair_maxima, &lines[index / NUM_COLUMNS]) {
+            codes += NUM_COLUMNS * level_positions(size, num_levels).len();
         }
     }
-    for (filter, lines) in table.columns.iter().zip(&lines) {
-        for group in table.columns.iter() {
+    codes
+}
+
+/// All HAVING blocks of one grid size: a line block per filter column, a group-size block per
+/// (filter, group), then a code block per (filter, group, sum).
+fn encode_having_blocks(
+    table: &Table,
+    groups: &[Groups],
+    maxima: &[Vec<u32>],
+    lines: &[Vec<Option<u32>>],
+    num_levels: usize,
+) -> Vec<Vec<u8>> {
+    let mut blocks: Vec<Vec<u8>> = lines.iter().map(|lines| encode_lines(lines)).collect();
+    for (index, pair_maxima) in maxima.iter().enumerate() {
+        blocks.push(encode_group_sizes(pair_maxima, &lines[index / NUM_COLUMNS]));
+    }
+    for (filter, lines) in table.columns.iter().zip(lines) {
+        let rows = rows_by_line(filter, lines);
+        for group in groups {
             for sum in table.columns.iter() {
-                blocks.push(encode_line_codes(filter, group, sum, lines, num_levels));
+                blocks.push(encode_line_codes(&line_sums(&rows, group, sum), num_levels));
             }
         }
     }
@@ -484,25 +509,37 @@ fn bounds_from_marks(marks: &[(u32, (u32, u32))], x: u32) -> (u32, u32) {
     (marks[idx].1.1 + 1, marks[idx - 1].1.1)
 }
 
+/// A column read as groups: `ids[row]` is the group of a row, numbered 0..count in value order.
+/// Per-group results can then live in plain arrays, much faster than a hash map.
+struct Groups {
+    ids: Vec<u32>,
+    count: usize,
+}
+
+/// Numbers the distinct values of a column; `sorted` is the same column in ascending order.
+fn number_groups(column: &[u32], sorted: &[u32]) -> Groups {
+    let mut distinct = sorted.to_vec();
+    distinct.dedup();
+    let ids = column
+        .iter()
+        .map(|value| distinct.partition_point(|other| other < value) as u32)
+        .collect();
+    Groups {
+        ids,
+        count: distinct.len(),
+    }
+}
+
 /// Finds the maximum filter value for each group and returns the maxima sorted ascending.
 /// Used as the distribution for the group workload so bounds count groups surviving the filter.
-fn group_maxima(filter: &[u32], group: &[u32]) -> Vec<u32> {
-    let mut map: HashMap<u32, u32> = HashMap::new();
-    for (&x, &y) in filter.iter().zip(group.iter()) {
-        match map.get_mut(&y) {
-            Some(max) => {
-                if x > *max {
-                    *max = x;
-                }
-            }
-            None => {
-                map.insert(y, x);
-            }
-        }
+fn group_maxima(filter: &[u32], group: &Groups) -> Vec<u32> {
+    let mut maxima = vec![0; group.count];
+    for (&value, &id) in filter.iter().zip(&group.ids) {
+        let max = &mut maxima[id as usize];
+        *max = value.max(*max);
     }
-    let mut result: Vec<u32> = map.into_values().collect();
-    result.sort_unstable();
-    result
+    maxima.sort_unstable();
+    maxima
 }
 
 const NUM_LINES: usize = 8;
@@ -525,8 +562,43 @@ fn line_positions(sorted_filter: &[u32], num_lines: usize) -> Vec<Option<u32>> {
     lines
 }
 
-/// Accumulates sum values per group over the rows passing the optional filter line.
-/// Returns the per-group sums sorted ascending so quantile marks can bound HAVING queries.
+/// Splits the row numbers by the last line they pass: rows[i] pass line i but not line i + 1.
+fn rows_by_line(filter: &[u32], lines: &[Option<u32>]) -> Vec<Vec<u32>> {
+    let mut rows = vec![Vec::new(); lines.len()];
+    for (row, &value) in filter.iter().enumerate() {
+        // The `None` line is first and every row passes it, so the index is at least 1.
+        let passed = lines.partition_point(|line| line.is_none_or(|x| x < value));
+        rows[passed - 1].push(row as u32);
+    }
+    rows
+}
+
+/// The sorted per-group SUMs of every line of one (filter, group, sum) triple, in one pass over
+/// the rows: from the strictest line to `None`, each line only adds the rows it keeps in addition.
+fn line_sums(rows: &[Vec<u32>], group: &Groups, sum: &[u32]) -> Vec<Vec<u64>> {
+    let mut totals = vec![0u64; group.count];
+    let mut has_rows = vec![false; group.count];
+    let mut result = vec![Vec::new(); rows.len()];
+    for (line, line_rows) in rows.iter().enumerate().rev() {
+        for &row in line_rows {
+            let id = group.ids[row as usize] as usize;
+            totals[id] += sum[row as usize] as u64;
+            has_rows[id] = true;
+        }
+        let mut sums: Vec<u64> = totals
+            .iter()
+            .zip(&has_rows)
+            .filter(|&(_, &has_rows)| has_rows)
+            .map(|(&total, _)| total)
+            .collect();
+        sums.sort_unstable();
+        result[line] = sums;
+    }
+    result
+}
+
+/// Debug helper: the sorted per-group SUMs of the rows passing one line, computed the plain way.
+/// The checks compare it with the faster `line_sums`.
 fn group_sums(filter: &[u32], group: &[u32], sum: &[u32], line: Option<u32>) -> Vec<u64> {
     let mut map: HashMap<u32, u64> = HashMap::new();
     for i in 0..filter.len() {
@@ -624,18 +696,21 @@ fn decode_lines(block: &[u8]) -> Vec<Option<u32>> {
     lines
 }
 
+/// The number of groups left after each line: those whose largest filter value passes it.
+fn groups_per_line(maxima: &[u32], lines: &[Option<u32>]) -> Vec<usize> {
+    lines
+        .iter()
+        .map(|line| line.map_or(maxima.len(), |x| count_greater(maxima, x)))
+        .collect()
+}
+
 /// For one (f, g): the number of groups left after each line, as varints.
-fn encode_group_sizes(filter: &[u32], group: &[u32], lines: &[Option<u32>]) -> Vec<u8> {
-    let mut num_groups = Vec::with_capacity(lines.len());
-    let maxima = group_maxima(filter, group);
-    for &line in lines {
-        let count = match line {
-            None => maxima.len(),
-            Some(x) => count_greater(&maxima, x),
-        };
-        write_varint(&mut num_groups, count as u32);
+fn encode_group_sizes(maxima: &[u32], lines: &[Option<u32>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(lines.len());
+    for size in groups_per_line(maxima, lines) {
+        write_varint(&mut out, size as u32);
     }
-    num_groups
+    out
 }
 
 /// Decodes the number of groups for each line from a varint-encoded buffer.
@@ -652,27 +727,17 @@ fn decode_group_sizes(block: &[u8], num_lines: usize) -> Vec<usize> {
 
 /// For one (f, g, s): one min and max SUM (varint u64), then per line one code byte per level.
 /// Lines without groups write nothing. The sizes come from `encode_group_sizes`, not from here.
-fn encode_line_codes(
-    filter: &[u32],
-    group: &[u32],
-    sum: &[u32],
-    lines: &[Option<u32>],
-    num_levels: usize,
-) -> Vec<u8> {
-    let line_sums: Vec<Vec<u64>> = lines
-        .iter()
-        .map(|&line| group_sums(filter, group, sum, line))
-        .collect();
-    let (min_sum, max_sum) = sum_range(&line_sums);
+fn encode_line_codes(line_sums: &[Vec<u64>], num_levels: usize) -> Vec<u8> {
+    let (min_sum, max_sum) = sum_range(line_sums);
 
-    let mut out: Vec<u8> = Vec::with_capacity(2 * 10 + lines.len() * num_levels);
+    let mut out: Vec<u8> = Vec::with_capacity(2 * 10 + line_sums.len() * num_levels);
     // All lines empty: nothing to write, the sizes already say so.
     if line_sums.iter().all(|sums| sums.is_empty()) {
         return out;
     }
     write_varint_u64(&mut out, min_sum);
     write_varint_u64(&mut out, max_sum);
-    for sorted_sums in &line_sums {
+    for sorted_sums in line_sums {
         for pos in level_positions(sorted_sums.len(), num_levels) {
             out.push(encode_sum(sorted_sums[pos], min_sum, max_sum));
         }
@@ -726,29 +791,35 @@ fn check_split_encoding(table: &Table, num_lines: usize, num_levels: usize) {
         sorted_filter.sort_unstable();
         let lines = line_positions(&sorted_filter, num_lines);
         assert_eq!(decode_lines(&encode_lines(&lines)), lines, "lines mismatch");
+        let rows = rows_by_line(filter, &lines);
 
         for group_column in 0..NUM_COLUMNS {
+            let mut sorted_group = table.columns[group_column].to_vec();
+            sorted_group.sort_unstable();
+            let groups = number_groups(table.columns[group_column], &sorted_group);
+            let maxima = group_maxima(filter, &groups);
+
             for sum_column in 0..NUM_COLUMNS {
                 let group = table.columns[group_column];
                 let sum = table.columns[sum_column];
 
                 // Encode and decode group sizes
-                let sizes_enc = encode_group_sizes(filter, group, &lines);
+                let sizes_enc = encode_group_sizes(&maxima, &lines);
                 let sizes = decode_group_sizes(&sizes_enc, lines.len());
 
                 // Encode and decode line codes
-                let codes_enc = encode_line_codes(filter, group, sum, &lines, num_levels);
+                let codes_enc = encode_line_codes(&line_sums(&rows, &groups, sum), num_levels);
                 let levels = decode_line_codes(&codes_enc, &sizes, num_levels);
 
                 // Direct computation for comparison
                 let mut expected_sizes = Vec::with_capacity(lines.len());
                 let mut expected_levels = Vec::with_capacity(lines.len());
-                let line_sums: Vec<Vec<u64>> = lines
+                let expected_sums: Vec<Vec<u64>> = lines
                     .iter()
                     .map(|&line| group_sums(filter, group, sum, line))
                     .collect();
-                let range = sum_range(&line_sums);
-                for sums in &line_sums {
+                let range = sum_range(&expected_sums);
+                for sums in &expected_sums {
                     expected_sizes.push(sums.len());
                     expected_levels.push(pick_levels(sums, num_levels, range));
                 }
