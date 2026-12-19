@@ -262,10 +262,14 @@ fn check_having(table: &Table, num_lines: usize, num_levels: usize) {
 
                 let mut sizes = Vec::with_capacity(lines.len());
                 let mut levels = Vec::with_capacity(lines.len());
-                for &line in &lines {
-                    let sums = group_sums(filter, group, sum, line);
+                let line_sums: Vec<Vec<u64>> = lines
+                    .iter()
+                    .map(|&line| group_sums(filter, group, sum, line))
+                    .collect();
+                let range = sum_range(&line_sums);
+                for sums in &line_sums {
                     sizes.push(sums.len());
-                    levels.push(pick_levels(&sums, num_levels));
+                    levels.push(pick_levels(sums, num_levels, range));
                 }
 
                 for &x in xs.iter().step_by(step) {
@@ -538,15 +542,22 @@ fn group_sums(filter: &[u32], group: &[u32], sum: &[u32], line: Option<u32>) -> 
     result
 }
 
+/// The smallest and largest SUM over all lines of one (filter, group, sum) triple: the one log
+/// scale its codes share. (0, 0) when every line is empty.
+fn sum_range(line_sums: &[Vec<u64>]) -> (u64, u64) {
+    let min = line_sums.iter().filter_map(|sums| sums.first()).min();
+    let max = line_sums.iter().filter_map(|sums| sums.last()).max();
+    (min.copied().unwrap_or(0), max.copied().unwrap_or(0))
+}
+
 /// Picks quantile marks and their conservative decoded SUM intervals from sorted group sums.
 /// Uses the same byte quantization as HAVING blocks so encode/decode comparisons are exact.
-fn pick_levels(sums: &[u64], num_levels: usize) -> Vec<(usize, (u64, u64))> {
+fn pick_levels(sums: &[u64], num_levels: usize, range: (u64, u64)) -> Vec<(usize, (u64, u64))> {
     let sums_len = sums.len();
     if sums_len == 0 {
         return Vec::new();
     }
-    let min = sums[0];
-    let max = sums[sums_len - 1];
+    let (min, max) = range;
 
     level_positions(sums_len, num_levels)
         .into_iter()
@@ -584,7 +595,7 @@ fn line_bounds(levels: &[(usize, (u64, u64))], m: usize, y: u64) -> (u64, u64) {
 // HAVING data, split by who shares it:
 //   per filter column f:    the line values                 -> encode_lines / decode_lines
 //   per pair (f, g):        the number of groups of a line  -> encode_group_sizes / decode_group_sizes
-//   per triple (f, g, s):   min, max and codes of each line -> encode_line_codes / decode_line_codes
+//   per triple (f, g, s):   one min and max, then the codes of each line -> encode_line_codes / decode_line_codes
 
 /// Writes the `Some(x)` values of `lines` (the `None` line is implicit, always first):
 /// how many there are, then each value as the difference to the previous one.
@@ -639,7 +650,7 @@ fn decode_group_sizes(block: &[u8], num_lines: usize) -> Vec<usize> {
     num_groups
 }
 
-/// For one (f, g, s): per line, min and max SUM (varint u64) and one code byte per level.
+/// For one (f, g, s): one min and max SUM (varint u64), then per line one code byte per level.
 /// Lines without groups write nothing. The sizes come from `encode_group_sizes`, not from here.
 fn encode_line_codes(
     filter: &[u32],
@@ -648,27 +659,28 @@ fn encode_line_codes(
     lines: &[Option<u32>],
     num_levels: usize,
 ) -> Vec<u8> {
-    // Pre-allocate buffer for efficiency
-    let mut out: Vec<u8> = Vec::with_capacity(lines.len() * (2 * 10 + num_levels));
-    for &line in lines {
-        let sorted_sums = group_sums(filter, group, sum, line);
-        let len = sorted_sums.len();
-        if len == 0 {
-            continue;
-        }
-        let min_sum = sorted_sums[0];
-        let max_sum = sorted_sums[len - 1];
-        write_varint_u64(&mut out, min_sum);
-        write_varint_u64(&mut out, max_sum);
-        for pos in level_positions(len, num_levels) {
-            let code = encode_sum(sorted_sums[pos], min_sum, max_sum);
-            out.push(code);
+    let line_sums: Vec<Vec<u64>> = lines
+        .iter()
+        .map(|&line| group_sums(filter, group, sum, line))
+        .collect();
+    let (min_sum, max_sum) = sum_range(&line_sums);
+
+    let mut out: Vec<u8> = Vec::with_capacity(2 * 10 + lines.len() * num_levels);
+    // All lines empty: nothing to write, the sizes already say so.
+    if line_sums.iter().all(|sums| sums.is_empty()) {
+        return out;
+    }
+    write_varint_u64(&mut out, min_sum);
+    write_varint_u64(&mut out, max_sum);
+    for sorted_sums in &line_sums {
+        for pos in level_positions(sorted_sums.len(), num_levels) {
+            out.push(encode_sum(sorted_sums[pos], min_sum, max_sum));
         }
     }
     out
 }
 
-/// Decodes per-line min/max and code bytes from a buffer using known group sizes.
+/// Decodes the shared min/max and the code bytes from a buffer using known group sizes.
 /// Returns the decoded levels for each line, matching encode_line_codes.
 fn decode_line_codes(
     block: &[u8],
@@ -677,13 +689,17 @@ fn decode_line_codes(
 ) -> Vec<Vec<(usize, (u64, u64))>> {
     let mut pos = 0;
     let mut result = Vec::with_capacity(sizes.len());
+    // The range shared by all lines, absent when they are all empty.
+    let (mut min_sum, mut max_sum) = (0, 0);
+    if sizes.iter().any(|&size| size > 0) {
+        min_sum = read_varint_u64(block, &mut pos);
+        max_sum = read_varint_u64(block, &mut pos);
+    }
     for &size in sizes {
         if size == 0 {
             result.push(Vec::new());
             continue;
         }
-        let min_sum = read_varint_u64(block, &mut pos);
-        let max_sum = read_varint_u64(block, &mut pos);
         let mut levels = Vec::with_capacity(num_levels);
         for rank in level_positions(size, num_levels) {
             let code = block[pos];
@@ -727,10 +743,14 @@ fn check_split_encoding(table: &Table, num_lines: usize, num_levels: usize) {
                 // Direct computation for comparison
                 let mut expected_sizes = Vec::with_capacity(lines.len());
                 let mut expected_levels = Vec::with_capacity(lines.len());
-                for &line in &lines {
-                    let sums = group_sums(filter, group, sum, line);
+                let line_sums: Vec<Vec<u64>> = lines
+                    .iter()
+                    .map(|&line| group_sums(filter, group, sum, line))
+                    .collect();
+                let range = sum_range(&line_sums);
+                for sums in &line_sums {
                     expected_sizes.push(sums.len());
-                    expected_levels.push(pick_levels(&sums, num_levels));
+                    expected_levels.push(pick_levels(sums, num_levels, range));
                 }
 
                 assert_eq!(sizes, expected_sizes, "group sizes mismatch");
