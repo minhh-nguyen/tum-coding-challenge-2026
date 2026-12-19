@@ -8,7 +8,7 @@
 - The entire submission is **`src/user.rs`** (single file uploaded). Put all code/helpers there; do not edit `src/table.rs`, `src/query.rs`, or `src/main.rs` (needed locally, not uploaded).
 - `Cargo.toml`: Rust 2024, **std only, no dependencies**. Do not add crates.
 - Must compile for the competition: `cargo build --release --target wasm32-wasip2`. The local machine may need `rustup target add wasm32-wasip2` first. Release build must succeed before finishing.
-- Keep code clean, simple, and understandable; optimize for maximum estimation accuracy (competition target: top 3).
+- Keep code clean, simple, and understandable; optimize for maximum estimation accuracy (competition target: top 10).
 - Leaderboard is in `https://contest.tumuchdata.club/`
 
 ## How the submission works
