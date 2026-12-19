@@ -25,9 +25,9 @@
 - **Group**: `y=0`, positive sums → answer is `#distinct g among rows with c > x` (needs filter/group correlation).
 - **Having**: general `SELECT g ... WHERE c > x GROUP BY g HAVING SUM(s) > y` (also filter/group/sum correlations).
 - Per-query score: `0` if `l > t` or `u < t` (miss, also if `l > u`); else `1 + (t+1)/(t+1 + (u-l))`. Workload score = `50 * mean` (max 100); total = sum of 3 workloads (max 300).
-- **A miss costs >= 1 full point, so always covering `t` comes first**; then tighten bounds. Aim for valid `0 <= l <= u <= num_rows` estimates that never miss. Exact `[t,t]` gives 2.0.
 - Sample local data: ~4985 rows, 5 regular columns plus sample special columns `row_id` (unique 0..n-1) and `one` (constant 1); hidden workloads use similar real-world data. Statistics must handle arbitrary columns generically.
 - Column file format: 4-byte little-endian count followed by `count` little-endian `u32` values.
+- **The objective is the total score summed over all 3 workloads (max 300), not never missing**: a miss only costs points on that query/workload. One workload's score may drop slightly as long as the total score increases compared with the previous version. Always compare the total before and after a change with `make run_all`, and keep the change only if the total goes up.
 
 ## Commands
 
