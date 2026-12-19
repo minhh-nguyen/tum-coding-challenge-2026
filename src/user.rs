@@ -8,6 +8,8 @@ const BLOCK_LENGTHS: usize = UNIQUE_FLAGS + NUM_COLUMNS;
 const NUM_BLOCKS: usize = NUM_COLUMNS + NUM_COLUMNS * NUM_COLUMNS;
 const HEADER_LEN: usize = BLOCK_LENGTHS + 2 * NUM_BLOCKS;
 
+/// Builds the 16 kB statistics for all five columns and their filter/group pairs.
+/// Encodes mark blocks for the sorted columns and group-maxima arrays, shrinking the ratio until they fit.
 pub fn build_statistics(table: &Table, statistics: &mut [u8]) {
     let n = table.num_rows() as u32;
     let debug = std::env::var_os("MARKS_DEBUG").is_some();
@@ -51,13 +53,16 @@ pub fn build_statistics(table: &Table, statistics: &mut [u8]) {
             break;
         }
         ratio = 1.0 + (ratio - 1.0) * 1.1;
-    }
+    };
 
     if debug {
         for index in 0..NUM_COLUMNS {
             eprintln!("column {index}: #marks = {}", all_marks[index].len());
             check_marks(&arrays[index], &all_marks[index]);
         }
+        check_having(table);
+        check_split_encoding(table);
+        eprintln!("split encoding: round trip ok");
     }
 
     for index in 0..NUM_COLUMNS {
@@ -73,6 +78,8 @@ pub fn build_statistics(table: &Table, statistics: &mut [u8]) {
     }
 }
 
+/// Appends a u32 to the buffer as a base-128 varint to save bytes.
+/// Small deltas between consecutive marks then fit in a single byte.
 fn write_varint(out: &mut Vec<u8>, mut value: u32) {
     while value >= 0x80 {
         out.push((value & 0x7f) as u8 | 0x80);
@@ -81,6 +88,34 @@ fn write_varint(out: &mut Vec<u8>, mut value: u32) {
     out.push(value as u8);
 }
 
+/// Writes a u64 as a base-128 varint for HAVING block metadata.
+/// The format matches `read_varint_u64` and uses only the bytes the value needs.
+fn write_varint_u64(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push((value as u8 & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+/// Reads one base-128 u64 varint and advances the current position.
+/// Mirrors `write_varint_u64` for SUM minima and maxima.
+fn read_varint_u64(bytes: &[u8], pos: &mut usize) -> u64 {
+    let mut value = 0u64;
+    let mut shift = 0;
+    loop {
+        let byte = bytes[*pos];
+        *pos += 1;
+        value |= ((byte & 0x7f) as u64) << shift;
+        if byte < 0x80 {
+            return value;
+        }
+        shift += 7;
+    }
+}
+
+/// Reads one base-128 varint from the buffer at pos and advances pos.
+/// Mirrors write_varint so the decoder recovers the exact encoded integers.
 fn read_varint(bytes: &[u8], pos: &mut usize) -> u32 {
     let mut value = 0;
     let mut shift = 0;
@@ -95,6 +130,8 @@ fn read_varint(bytes: &[u8], pos: &mut usize) -> u32 {
     }
 }
 
+/// Serializes a mark list into a compact block: n, mark count, then value and count deltas.
+/// Deltas keep varints short, letting about 250 marks fit in the 16 kB budget.
 fn encode_marks(marks: &[(u32, (u32, u32))], n: u32) -> Vec<u8> {
     let mut out = Vec::new();
     write_varint(&mut out, n);
@@ -108,6 +145,8 @@ fn encode_marks(marks: &[(u32, (u32, u32))], n: u32) -> Vec<u8> {
     out
 }
 
+/// Decodes one statistics block back into its marks, each tagged with n.
+/// The estimate step uses the recovered (value, count) marks to bound the answer.
 fn decode_marks(block: &[u8]) -> Vec<(u32, (u32, u32))> {
     let mut pos = 0;
     let n = read_varint(block, &mut pos);
@@ -122,6 +161,8 @@ fn decode_marks(block: &[u8]) -> Vec<(u32, (u32, u32))> {
     marks
 }
 
+/// Debug helper: checks that marks never miss the true cardinality for any x.
+/// Reports violations and expected scores over all rows and all distinct values.
 fn check_marks(sorted: &[u32], marks: &[(u32, (u32, u32))]) {
     let per_row: Vec<u32> = sorted.to_vec();
     let mut per_distinct = per_row.clone();
@@ -133,6 +174,73 @@ fn check_marks(sorted: &[u32], marks: &[(u32, (u32, u32))]) {
     eprintln!("  per distinct: violations = {violations}, score = {score:.2}");
 }
 
+/// Checks HAVING bounds over sampled row-derived filter and group-sum thresholds.
+/// Reports missed bounds and the mean query score across all column-role combinations.
+fn check_having(table: &Table) {
+    let mut violations = 0;
+    let mut score_sum = 0.0;
+    let mut cases = 0;
+
+    for filter_column in 0..NUM_COLUMNS {
+        for group_column in 0..NUM_COLUMNS {
+            for sum_column in 0..NUM_COLUMNS {
+                let (filter, group, sum) = (
+                    table.columns[filter_column],
+                    table.columns[group_column],
+                    table.columns[sum_column],
+                );
+                let mut sorted_filter = filter.to_vec();
+                sorted_filter.sort_unstable();
+
+                let lines = line_positions(&sorted_filter);
+                let mut xs = filter.to_vec();
+                xs.sort_unstable();
+                xs.dedup();
+                let step = (xs.len() / 256).max(1);
+
+                let mut sizes = Vec::with_capacity(lines.len());
+                let mut levels = Vec::with_capacity(lines.len());
+                for &line in &lines {
+                    let sums = group_sums(filter, group, sum, line);
+                    sizes.push(sums.len());
+                    levels.push(pick_levels(&sums, NUM_LEVELS));
+                }
+
+                for &x in xs.iter().step_by(step) {
+                    let sums = group_sums(filter, group, sum, Some(x));
+                    let mut ys = sums.clone();
+                    ys.extend(sums.iter().map(|&value| value.saturating_sub(1)));
+                    ys.push(0);
+                    ys.sort_unstable();
+                    ys.dedup();
+
+                    for y in ys {
+                        let truth = sums.iter().filter(|&&value| value > y).count() as u64;
+                        let (lower, upper) = having_bounds(&lines, &levels, &sizes, x, y);
+                        cases += 1;
+                        if lower > truth || truth > upper {
+                            violations += 1;
+                        } else {
+                            score_sum += 1.0
+                                + (truth as f64 + 1.0)
+                                    / (truth as f64 + 1.0 + (upper - lower) as f64);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let score = if cases == 0 {
+        0.0
+    } else {
+        50.0 * score_sum / cases as f64
+    };
+    eprintln!("having: violations = {violations}, score = {score:.2}");
+}
+
+/// Evaluates the bounds of marks against the true counts for a set of x values.
+/// Returns the number of misses and the average workload score (0..100) for debugging.
 fn measure(sorted: &[u32], marks: &[(u32, (u32, u32))], xs: &[u32]) -> (usize, f64) {
     let mut violations = 0;
     let mut score_sum = 0.0;
@@ -151,6 +259,8 @@ fn measure(sorted: &[u32], marks: &[(u32, (u32, u32))], xs: &[u32]) -> (usize, f
     (violations, 50.0 * score_sum / xs.len() as f64)
 }
 
+/// Estimates the (lower, upper) answer cardinality for a query from the statistics.
+/// Picks the filter block when the group column is unique, otherwise the pair block, then bounds via marks.
 pub fn estimate(statistics: &[u8], query: &Query) -> (u64, u64) {
     let f = query.filter_column;
     let g = query.group_column;
@@ -179,11 +289,15 @@ pub fn estimate(statistics: &[u8], query: &Query) -> (u64, u64) {
     }
 }
 
+/// Counts how many entries of a sorted slice are strictly greater than x.
+/// Gives the true filter cardinality used to build marks and to check their bounds.
 fn count_greater(sorted: &[u32], x: u32) -> usize {
     let idx = sorted.partition_point(|&v| v <= x);
     sorted.len() - idx
 }
 
+/// Lists the counts k for which a mark is stored: 1, 2, 3, then ~ratio apart up to n.
+/// These ranks space marks evenly in count space so bounds stay tight near both ends.
 fn mark_counts(n: usize, ratio: f64) -> Vec<usize> {
     let mut marks = Vec::new();
     let mut k = 1;
@@ -195,6 +309,8 @@ fn mark_counts(n: usize, ratio: f64) -> Vec<usize> {
     marks
 }
 
+/// Builds the sorted mark list for one sorted array: min, counted ranks at the chosen ratio, and max.
+/// Duplicate values at neighboring ranks are merged, and every mark stores n alongside (value, count).
 fn build_marks(sorted: &[u32], ratio: f64) -> Vec<(u32, (u32, u32))> {
     let n = sorted.len();
     let n32 = n as u32;
@@ -229,6 +345,8 @@ fn build_marks(sorted: &[u32], ratio: f64) -> Vec<(u32, (u32, u32))> {
     marks
 }
 
+/// Bounds the number of entries greater than x using the surrounding marks.
+/// Returns an exact value on a mark, (n, n) below the min mark, and a tight [l, u] in between.
 fn bounds_from_marks(marks: &[(u32, (u32, u32))], x: u32) -> (u32, u32) {
     if marks.is_empty() {
         return (0, 0);
@@ -252,6 +370,8 @@ fn bounds_from_marks(marks: &[(u32, (u32, u32))], x: u32) -> (u32, u32) {
     (marks[idx].1.1 + 1, marks[idx - 1].1.1)
 }
 
+/// Finds the maximum filter value for each group and returns the maxima sorted ascending.
+/// Used as the distribution for the group workload so bounds count groups surviving the filter.
 fn group_maxima(filter: &[u32], group: &[u32]) -> Vec<u32> {
     let mut map: HashMap<u32, u32> = HashMap::new();
     for (&x, &y) in filter.iter().zip(group.iter()) {
@@ -268,5 +388,332 @@ fn group_maxima(filter: &[u32], group: &[u32]) -> Vec<u32> {
     }
     let mut result: Vec<u32> = map.into_values().collect();
     result.sort_unstable();
+    result
+}
+
+const NUM_LINES: usize = 8;
+const NUM_LEVELS: usize = 12;
+
+/// Produces the x thresholds ("lines") of the having grid, strictly increasing.
+/// None keeps all rows, Some(x) keeps rows with c > x at ranks n/8..7n/8 of the filter column.
+fn line_positions(sorted_filter: &[u32]) -> Vec<Option<u32>> {
+    let n = sorted_filter.len();
+    let mut lines = vec![None];
+    if n == 0 {
+        return lines;
+    }
+    for i in 1..NUM_LINES {
+        let value = sorted_filter[n * i / NUM_LINES];
+        if lines.last() != Some(&Some(value)) {
+            lines.push(Some(value));
+        }
+    }
+    lines
+}
+
+/// Accumulates sum values per group over the rows passing the optional filter line.
+/// Returns the per-group sums sorted ascending so quantile marks can bound HAVING queries.
+fn group_sums(filter: &[u32], group: &[u32], sum: &[u32], line: Option<u32>) -> Vec<u64> {
+    let mut map: HashMap<u32, u64> = HashMap::new();
+    for i in 0..filter.len() {
+        if let Some(limit) = line {
+            if filter[i] <= limit {
+                continue;
+            }
+        }
+        *map.entry(group[i]).or_insert(0) += sum[i] as u64;
+    }
+    let mut result: Vec<u64> = map.into_values().collect();
+    result.sort_unstable();
+    result
+}
+
+/// Picks quantile marks and their conservative decoded SUM intervals from sorted group sums.
+/// Uses the same byte quantization as HAVING blocks so encode/decode comparisons are exact.
+fn pick_levels(sums: &[u64], num_levels: usize) -> Vec<(usize, (u64, u64))> {
+    let sums_len = sums.len();
+    if sums_len == 0 {
+        return Vec::new();
+    }
+    let min = sums[0];
+    let max = sums[sums_len - 1];
+
+    level_positions(sums_len, num_levels)
+        .into_iter()
+        .map(|pos| {
+            let code = encode_sum(sums[pos], min, max);
+            (pos, (decode_lo(code, min, max), decode_hi(code, min, max)))
+        })
+        .collect()
+}
+
+/// Bounds (lower, upper) on the number of groups of one line whose SUM is greater than y.
+/// Rank marks provide conservative bounds between sampled cumulative-sum levels.
+fn line_bounds(levels: &[(usize, (u64, u64))], m: usize, y: u64) -> (u64, u64) {
+    if levels.is_empty() {
+        return (0, 0);
+    }
+
+    // Upper bound: every group up to the last level whose hi <= y has SUM <= y.
+    let proven_at_most_y = levels.partition_point(|&(_, (_, hi))| hi <= y);
+    let upper = match proven_at_most_y {
+        0 => m,
+        count => m - 1 - levels[count - 1].0,
+    };
+
+    // Lower bound: every group from the first level whose lo > y on has SUM > y.
+    let not_proven_above_y = levels.partition_point(|&(_, (lo, _))| lo <= y);
+    let lower = match levels.get(not_proven_above_y) {
+        Some(&(pos, _)) => m - pos,
+        None => 0,
+    };
+
+    (lower as u64, upper as u64)
+}
+
+// HAVING data, split by who shares it:
+//   per filter column f:    the line values                 -> encode_lines / decode_lines
+//   per pair (f, g):        the number of groups of a line  -> encode_group_sizes / decode_group_sizes
+//   per triple (f, g, s):   min, max and codes of each line -> encode_line_codes / decode_line_codes
+
+/// Writes the `Some(x)` values of `lines` (the `None` line is implicit, always first):
+/// how many there are, then each value as the difference to the previous one.
+fn encode_lines(lines: &[Option<u32>]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let values: Vec<u32> = lines.iter().flatten().copied().collect();
+    write_varint(&mut out, values.len() as u32);
+    let mut prev = 0;
+    for &v in &values {
+        write_varint(&mut out, v - prev);
+        prev = v;
+    }
+    out
+}
+
+/// Inverse of `encode_lines`: returns the lines with `None` first.
+fn decode_lines(block: &[u8]) -> Vec<Option<u32>> {
+    let mut pos = 0;
+    let count = read_varint(block, &mut pos);
+    let mut lines = vec![None];
+    let mut prev = 0;
+    for _ in 0..count {
+        prev += read_varint(block, &mut pos);
+        lines.push(Some(prev));
+    }
+    lines
+}
+
+/// For one (f, g): the number of groups left after each line, as varints.
+fn encode_group_sizes(filter: &[u32], group: &[u32], lines: &[Option<u32>]) -> Vec<u8> {
+    let mut num_groups = Vec::with_capacity(lines.len());
+    let maxima = group_maxima(filter, group);
+    for &line in lines {
+        let count = match line {
+            None => maxima.len(),
+            Some(x) => count_greater(&maxima, x),
+        };
+        write_varint(&mut num_groups, count as u32);
+    }
+    num_groups
+}
+
+/// Decodes the number of groups for each line from a varint-encoded buffer.
+/// Returns a Vec of group counts, one per line.
+fn decode_group_sizes(block: &[u8], num_lines: usize) -> Vec<usize> {
+    let mut pos = 0;
+    let mut num_groups = Vec::with_capacity(num_lines);
+    for _ in 0..num_lines {
+        let count = read_varint(block, &mut pos) as usize;
+        num_groups.push(count);
+    }
+    num_groups
+}
+
+/// For one (f, g, s): per line, min and max SUM (varint u64) and one code byte per level.
+/// Lines without groups write nothing. The sizes come from `encode_group_sizes`, not from here.
+fn encode_line_codes(
+    filter: &[u32],
+    group: &[u32],
+    sum: &[u32],
+    lines: &[Option<u32>],
+    num_levels: usize,
+) -> Vec<u8> {
+    // Pre-allocate buffer for efficiency
+    let mut out: Vec<u8> = Vec::with_capacity(lines.len() * (2 * 10 + num_levels));
+    for &line in lines {
+        let sorted_sums = group_sums(filter, group, sum, line);
+        let len = sorted_sums.len();
+        if len == 0 {
+            continue;
+        }
+        let min_sum = sorted_sums[0];
+        let max_sum = sorted_sums[len - 1];
+        write_varint_u64(&mut out, min_sum);
+        write_varint_u64(&mut out, max_sum);
+        for pos in level_positions(len, num_levels) {
+            let code = encode_sum(sorted_sums[pos], min_sum, max_sum);
+            out.push(code);
+        }
+    }
+    out
+}
+
+/// Decodes per-line min/max and code bytes from a buffer using known group sizes.
+/// Returns the decoded levels for each line, matching encode_line_codes.
+fn decode_line_codes(
+    block: &[u8],
+    sizes: &[usize],
+    num_levels: usize,
+) -> Vec<Vec<(usize, (u64, u64))>> {
+    let mut pos = 0;
+    let mut result = Vec::with_capacity(sizes.len());
+    for &size in sizes {
+        if size == 0 {
+            result.push(Vec::new());
+            continue;
+        }
+        let min_sum = read_varint_u64(block, &mut pos);
+        let max_sum = read_varint_u64(block, &mut pos);
+        let mut levels = Vec::with_capacity(num_levels);
+        for rank in level_positions(size, num_levels) {
+            let code = block[pos];
+            pos += 1;
+            levels.push((
+                rank,
+                (
+                    decode_lo(code, min_sum, max_sum),
+                    decode_hi(code, min_sum, max_sum),
+                ),
+            ));
+        }
+        result.push(levels);
+    }
+    result
+}
+
+/// Debug check: encodes and decodes lines, group sizes and line codes for all (f, g, s) triples.
+/// Asserts that round-trip results match direct computation for every line.
+fn check_split_encoding(table: &Table) {
+    for filter_column in 0..NUM_COLUMNS {
+        let filter = table.columns[filter_column];
+        let mut sorted_filter = filter.to_vec();
+        sorted_filter.sort_unstable();
+        let lines = line_positions(&sorted_filter);
+        assert_eq!(decode_lines(&encode_lines(&lines)), lines, "lines mismatch");
+
+        for group_column in 0..NUM_COLUMNS {
+            for sum_column in 0..NUM_COLUMNS {
+                let group = table.columns[group_column];
+                let sum = table.columns[sum_column];
+
+                // Encode and decode group sizes
+                let sizes_enc = encode_group_sizes(filter, group, &lines);
+                let sizes = decode_group_sizes(&sizes_enc, lines.len());
+
+                // Encode and decode line codes
+                let codes_enc = encode_line_codes(filter, group, sum, &lines, NUM_LEVELS);
+                let levels = decode_line_codes(&codes_enc, &sizes, NUM_LEVELS);
+
+                // Direct computation for comparison
+                let mut expected_sizes = Vec::with_capacity(lines.len());
+                let mut expected_levels = Vec::with_capacity(lines.len());
+                for &line in &lines {
+                    let sums = group_sums(filter, group, sum, line);
+                    expected_sizes.push(sums.len());
+                    expected_levels.push(pick_levels(&sums, NUM_LEVELS));
+                }
+
+                assert_eq!(sizes, expected_sizes, "group sizes mismatch");
+                assert_eq!(levels, expected_levels, "levels mismatch");
+            }
+        }
+    }
+}
+
+/// Position of v on the log scale between min and max, in [0, 1] (needs max > min).
+fn log_position(v: u64, min: u64, max: u64) -> f64 {
+    let low = ((min + 1) as f64).ln();
+    let high = ((max + 1) as f64).ln();
+    (((v + 1) as f64).ln() - low) / (high - low)
+}
+
+/// The value at position p of the log scale, the inverse of `log_position` (needs max > min).
+fn log_value(p: f64, min: u64, max: u64) -> f64 {
+    let low = ((min + 1) as f64).ln();
+    let high = ((max + 1) as f64).ln();
+    (low + p * (high - low)).exp() - 1.0
+}
+
+/// Compresses a SUM in [min, max] into one byte: 256 steps on a log scale, so small SUMs
+/// (where one unit is a large relative change) get finer steps than large ones.
+fn encode_sum(v: u64, min: u64, max: u64) -> u8 {
+    if max <= min {
+        return 0;
+    }
+    (log_position(v, min, max) * 255.0)
+        .floor()
+        .clamp(0.0, 255.0) as u8
+}
+
+/// A value <= every SUM that `encode_sum` maps to `code`: the proof that SUM > y needs a lower
+/// value. The 1 of slack covers floating point rounding.
+fn decode_lo(code: u8, min: u64, max: u64) -> u64 {
+    if max <= min {
+        return min;
+    }
+    let value = log_value(code as f64 / 255.0, min, max).floor() - 1.0;
+    (value.max(min as f64) as u64).clamp(min, max)
+}
+
+/// A value >= every SUM that `encode_sum` maps to `code`: the proof that SUM <= y needs a higher
+/// value.
+fn decode_hi(code: u8, min: u64, max: u64) -> u64 {
+    if max <= min {
+        return min;
+    }
+    let value = log_value((code as f64 + 1.0) / 255.0, min, max).ceil() + 1.0;
+    (value.max(min as f64) as u64).clamp(min, max)
+}
+
+/// Combines the two neighboring filter lines to bound groups for an arbitrary x and SUM threshold y.
+/// Uses the less-filtered line for the upper bound and the more-filtered line for the lower bound.
+fn having_bounds(
+    lines: &[Option<u32>],
+    levels: &[Vec<(usize, (u64, u64))>],
+    sizes: &[usize],
+    x: u32,
+    y: u64,
+) -> (u64, u64) {
+    if lines.is_empty() {
+        return (0, 0);
+    }
+
+    let idx = lines.partition_point(|line| line.is_none_or(|value| value <= x));
+    if idx > 0 && lines[idx - 1] == Some(x) {
+        return line_bounds(&levels[idx - 1], sizes[idx - 1], y);
+    }
+    if idx == lines.len() {
+        let (_, upper) = line_bounds(&levels[idx - 1], sizes[idx - 1], y);
+        return (0, upper);
+    }
+
+    let (_, upper) = line_bounds(&levels[idx - 1], sizes[idx - 1], y);
+    let (lower, _) = line_bounds(&levels[idx], sizes[idx], y);
+    (lower, upper)
+}
+
+/// Calculate positions for levels
+/// loop over m elements and calculate the position of level k
+/// The ranks (0-based, increasing, no duplicates) of the `num_levels` levels of a line with
+/// `num_groups` groups, evenly spread from the smallest group (0) to the largest (num_groups - 1).
+/// The decoder recomputes them with this function, because only the codes are stored.
+fn level_positions(num_groups: usize, num_levels: usize) -> Vec<usize> {
+    if num_groups == 0 {
+        return Vec::new();
+    }
+    let mut result: Vec<usize> = (0..num_levels)
+        .map(|i| i * (num_groups - 1) / (num_levels - 1).max(1))
+        .collect();
+    result.dedup();
     result
 }
