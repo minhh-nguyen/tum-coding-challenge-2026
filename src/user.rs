@@ -1,25 +1,51 @@
-//! Statistics for `SELECT g FROM t WHERE c > x GROUP BY g HAVING SUM(s) > y`.
+//! Statistics for `SELECT g FROM t WHERE c > x GROUP BY g HAVING SUM(s) > y`, in 16 KiB.
 //!
-//! 1. Heads: the rows with the largest values of every column, stored almost exactly.
-//! 2. Rows:  rows with c > x, as straight segments with a bounded relative error.
-//! 3. Groups: distinct g among the first r rows (ordered by c), with the measured error.
-//! 4. Surfaces: for every (c, g, s) some SUM quantiles at some row counts ("lines").
-//!    An estimate interpolates between lines and adds an error window calibrated during the build.
+//! For every pair (filter c, group g) the statistics keep two kinds of facts:
 //!
-//! Everything is written by an adaptive range coder. The build tries several grids that fit and
-//! keeps the one with the best score on queries it generates itself.
+//! 1. Chunks: the largest filter value of some groups, so `x` tells how many groups have a
+//!    row above it (the answer of a `group` query), with a proven lower and upper bound.
+//! 2. A grid: for some lines (the rows above an x mark) and some y marks, how many groups have
+//!    a SUM above the mark. A count only grows with more rows and only shrinks with a larger y,
+//!    so the grid cells around a query give a proven lower and upper bound of its answer.
+//!
+//! `estimate` also interpolates the grid to guess the answer inside the proven range, and a
+//! window chosen by the build (on test queries it asks itself) moves the answer from the guess
+//! towards the proven bounds. Everything is written by an adaptive range coder.
+//!
+//! Layout of the file: numbers of the format, statistics and their coding, estimate, build.
 
 use crate::query::Query;
 use crate::table::{NUM_COLUMNS, Table};
-use std::collections::HashMap;
 
 const N: usize = NUM_COLUMNS;
-/// Coordinates of sums run from 0 (largest) to UNITS (smallest).
-const UNITS: u64 = 4096;
-/// Bits kept of a value stored in a head.
-const HEAD_BITS: u32 = 14;
-/// Bits kept of a sum in the scales.
-const KEY_BITS: usize = 12;
+/// Group maxima per (filter, group) pair.
+const NUM_CHUNKS: usize = 160;
+/// The same if every row is its own group: such a pair answers the filter queries.
+const UNIQUE_CHUNKS: usize = 800;
+/// Columns with at most this many values store their exact row counts.
+const NUM_VALUES: usize = 256;
+/// x marks (lines) per filter column.
+const NUM_LINES: usize = 16;
+/// A grid with fewer y marks is hardly useful: use fewer chunks to make room.
+const MIN_MARKS: usize = 10;
+/// y marks to choose from per (group, sum) pair.
+const MAX_MARKS: usize = 255;
+/// Precision of the y marks: bits of a sum that are kept.
+const SUM_BITS: u32 = 10;
+/// Precision of the counts in the grid; counts below 2^COUNT_BITS stay exact.
+const COUNT_BITS: u32 = 4;
+/// Group columns with more different values get fewer y marks.
+const MANY_GROUPS: usize = 3000;
+/// Test queries between two x marks, and y values for each of them.
+const TRAIN_X: usize = 6;
+const TRAIN_Y: f64 = 32.0;
+/// Test queries used to choose one window, and the score a miss costs there.
+const MAX_TESTS: usize = 400;
+const MISS_PENALTY: f64 = 5.0;
+/// Levels of a window side, written with 4 bits.
+const WINDOW_LEVELS: u8 = 16;
+/// Bytes kept free, because the size of the final statistics may differ by a few bytes.
+const SAFETY_BYTES: usize = 8;
 
 // ---------------------------------------------------------------- range coder
 
@@ -195,7 +221,6 @@ struct Number {
     width: [Chance; 64],
     first: [Chance; 64],
     second: [[Chance; 2]; 64],
-    sign: Chance,
 }
 
 impl Number {
@@ -204,7 +229,6 @@ impl Number {
             width: [Chance::NEW; 64],
             first: [Chance::NEW; 64],
             second: [[Chance::NEW; 2]; 64],
-            sign: Chance::NEW,
         }
     }
 
@@ -233,1236 +257,1058 @@ impl Number {
         }
         result
     }
-
-    fn signed(&mut self, coder: &mut impl Coder, value: i64) -> i64 {
-        let size = self.unsigned(coder, value.unsigned_abs()) as i64;
-        if size != 0 && coder.bit(&mut self.sign, value < 0) {
-            -size
-        } else {
-            size
-        }
-    }
 }
 
 fn bit_width(value: u64) -> usize {
     (64 - value.leading_zeros()) as usize
 }
 
-// ---------------------------------------------------------------- statistics
+// ---------------------------------------------------------------- numbers of the format
 
-/// An estimate with bounds that hold for the stored data.
-#[derive(Clone, Copy)]
-struct Bounds {
-    guess: f64,
-    lower: u64,
-    upper: u64,
+/// Keeps the `bits` highest bits of a number. The result is a code that keeps the order of
+/// the numbers; numbers below 2^bits keep their value.
+fn round_code(number: u64, bits: u32) -> u32 {
+    let shift = bit_width(number).saturating_sub(bits as usize) as u32;
+    (shift << (bits - 1)) + (number >> shift) as u32
 }
 
-impl Bounds {
-    fn exact(value: u64) -> Self {
-        Bounds {
-            guess: value as f64,
-            lower: value,
-            upper: value,
-        }
-    }
-
-    fn new(guess: f64, lower: u64, upper: u64) -> Self {
-        let lower = lower.min(upper);
-        Bounds {
-            guess: guess.clamp(lower as f64, upper as f64),
-            lower,
-            upper,
-        }
-    }
+/// The smallest number that has this code.
+fn smallest_with_code(code: u32, bits: u32) -> u64 {
+    let shift = (code >> (bits - 1)).max(1) - 1;
+    ((code - (shift << (bits - 1))) as u64) << shift
 }
 
-/// Distinct groups among the first rows, at one position of `row_grid`, with the codes of the
-/// largest error below and above the interpolated value on the segment before it.
-#[derive(Clone, Copy, Default, PartialEq, Debug)]
-struct GroupPoint {
-    groups: u64,
-    too_high: u32,
-    too_low: u32,
+fn sum_code(sum: u64) -> u32 {
+    round_code(sum, SUM_BITS)
 }
 
-/// Prefix of the rows ordered by a filter column (largest first) and its group counts.
-#[derive(Clone, Default, PartialEq, Debug)]
-struct Line {
-    rows: u64,
-    groups: [u64; N],
+fn smallest_sum(code: u32) -> u64 {
+    smallest_with_code(code, SUM_BITS)
 }
 
-/// A row of a head. Values of other columns are rounded down, so equal groups are recognised by
-/// their labels: the distinct values of a column are numbered as they appear in the heads.
-#[derive(Clone, Copy, Default, PartialEq, Debug)]
-struct HeadRow {
-    values: [u32; N],
-    labels: [u32; N],
+fn count_code(count: u32) -> u32 {
+    round_code(count as u64, COUNT_BITS)
 }
 
-#[derive(Clone, Default, PartialEq, Debug)]
-struct Statistics {
-    num_rows: u64,
-    /// Relative error of the row counts in 1/10000.
-    row_error: u64,
-    num_levels: u64,
-    /// Width of one sum code in coordinate units.
-    code_width: u64,
-    unique: [bool; N],
-    has_zero: [bool; N],
-    heads: [Vec<HeadRow>; N],
-    /// (x, rows with c > x), x descending.
-    knots: [Vec<(u32, u64)>; N],
-    /// [c * N + g]
-    group_points: Vec<Vec<GroupPoint>>,
-    lines: [Vec<Line>; N],
-    /// [g * N + s]: (sum key, coordinate), descending sums.
-    scales: Vec<Vec<(u64, u64)>>,
-    /// [triple][line][level]
-    codes: Vec<Vec<Vec<u32>>>,
-    /// [triple]: window factor codes below and above the guess.
-    windows: Vec<[u32; 2]>,
+/// The largest count with this code is `smallest_count(code + 1) - 1`.
+fn smallest_count(code: u32) -> u32 {
+    smallest_with_code(code, COUNT_BITS) as u32
+}
+
+/// Which of the `n` sorted group maxima chunk `k` of `chunks` keeps: every one at the start,
+/// then fewer and fewer, so both small and large answers get tight bounds.
+fn position(k: f64, n: f64, chunks: f64) -> u32 {
+    let p = if n <= chunks {
+        k
+    } else {
+        n.powf(k / (chunks - 1.0)) - 1.0
+    };
+    p.max(k).min(n - 1.0) as u32
+}
+
+/// Filtering and grouping by the same column is an unlikely query: it gets fewer lines.
+fn line_step(filter: usize, group: usize) -> usize {
+    if filter == group { 4 } else { 1 }
+}
+
+fn pair(filter: usize, group: usize) -> usize {
+    filter * N + group
 }
 
 fn triple(filter: usize, group: usize, sum: usize) -> usize {
-    (filter * N + group) * N + sum
+    pair(filter, group) * N + sum
 }
 
-/// Row counts 0, 1, 2, ... growing by 25 % up to all rows.
-fn row_grid(num_rows: u64) -> Vec<u64> {
-    let mut grid = vec![0];
-    let mut last = 0;
-    while last < num_rows {
-        last = (last + 1).max(last * 5 / 4).min(num_rows);
-        grid.push(last);
+fn window_index(filter: usize, group: usize, sum: usize, on_line: bool) -> usize {
+    triple(filter, group, sum) * 2 + on_line as usize
+}
+
+// ---------------------------------------------------------------- statistics
+
+/// Everything `estimate` knows about the table.
+///
+/// A *line* is a prefix of the rows ordered by a filter column, largest value first: the rows
+/// with filter > `x_marks[i]`. Line number `x_marks.len()` holds all rows.
+#[derive(Default)]
+struct Statistics {
+    num_rows: u32,
+    /// Chunks kept per pair; smaller if there is no room for a grid otherwise.
+    max_chunks: u32,
+    min: [u32; N],
+    distinct_count: [u32; N],
+    /// Columns with few values: every value (descending) and the number of rows with a value
+    /// at least as large.
+    distinct_values: [Vec<u32>; N],
+    row_counts: [Vec<u32>; N],
+    x_marks: [Vec<u32>; N],
+    /// [filter][group]: the largest filter value of some groups, descending. Chunk k holds the
+    /// group at `position(k, ..)` of all groups ordered by that value.
+    chunks: Vec<Vec<u32>>,
+    /// [filter][group]: the exact number of groups on every line.
+    line_groups: Vec<Vec<u32>>,
+    /// [group][sum]: the y marks as `sum_code`, ascending.
+    y_marks: Vec<Vec<u32>>,
+    /// [filter][group][sum]: for every stored line and y mark, `count_code` of the number of
+    /// groups with a sum code above the mark. Lines are stored from the strictest one.
+    grid: Vec<Vec<u32>>,
+    /// [filter][group][sum][on a line]: how far the answer is moved from the guess towards the
+    /// guaranteed bounds, as a level for each side.
+    windows: Vec<[u8; 2]>,
+}
+
+/// Adaptive models of the numbers in the statistics, one for every kind of number.
+struct Models {
+    header: Number,
+    distinct_values: Vec<Number>,
+    row_counts: Vec<Number>,
+    x_marks: Vec<Number>,
+    chunks: Vec<Number>,
+    line_groups: Vec<Number>,
+    y_marks: Vec<Number>,
+    /// Grid counts that can take at most MAX_SMALL values, by (how many, last drop).
+    small_counts: Vec<Number>,
+    large_counts: Number,
+}
+
+impl Models {
+    fn new() -> Self {
+        Models {
+            header: Number::new(),
+            distinct_values: Number::many(LIST_CONTEXTS),
+            row_counts: Number::many(LIST_CONTEXTS),
+            x_marks: Number::many(LIST_CONTEXTS),
+            chunks: Number::many(LIST_CONTEXTS),
+            line_groups: Number::many(LIST_CONTEXTS),
+            y_marks: Number::many(LIST_CONTEXTS),
+            small_counts: Number::many(16 * 16),
+            large_counts: Number::new(),
+        }
     }
-    grid
 }
 
-/// Group ranks (largest sum first) whose sums are stored; denser at the large sums.
-fn level_ranks(groups: u64, num_levels: u64) -> Vec<u64> {
-    if groups == 0 {
-        return Vec::new();
+const LIST_CONTEXTS: usize = 13;
+const MAX_SMALL: u32 = 32;
+
+/// A sorted list as gaps. A gap is guessed from the size of the gap before it.
+fn transfer_sorted<C: Coder>(
+    c: &mut C,
+    models: &mut [Number],
+    list: &mut Vec<u32>,
+    size: usize,
+    ascending: bool,
+) {
+    list.resize(size, 0);
+    let (mut last, mut width) = (0u32, 0usize);
+    for i in 0..size {
+        let up = i == 0 || ascending;
+        let gap = if up {
+            list[i].wrapping_sub(last)
+        } else {
+            last.wrapping_sub(list[i])
+        };
+        let gap = models[(i > 0) as usize + width.min(11)].unsigned(c, gap as u64) as u32;
+        list[i] = if up {
+            last.wrapping_add(gap)
+        } else {
+            last.wrapping_sub(gap)
+        };
+        last = list[i];
+        width = if i == 0 { 0 } else { bit_width(gap as u64) };
     }
-    let last = (num_levels - 1) as f64;
-    let rank = |level| ((groups - 1) as f64 * (level as f64 / last).powf(1.5)).round() as u64;
-    let mut ranks: Vec<u64> = (0..num_levels).map(rank).collect();
-    ranks.dedup();
-    ranks
-}
-
-fn error_value(code: u32) -> f64 {
-    0.49 * 1.35f64.powi(code as i32)
-}
-
-fn error_code(error: f64) -> u32 {
-    (0..63)
-        .find(|&code| error_value(code) >= error)
-        .unwrap_or(63)
-}
-
-/// Low bits of a head value that are not stored: HEAD_BITS significant ones are kept.
-fn dropped_bits(value: u32) -> u32 {
-    (32 - value.leading_zeros()).saturating_sub(HEAD_BITS)
-}
-
-/// Interpolation that is linear in log-log space: group counts grow like a power of the rows.
-fn interpolate_power(x0: f64, y0: f64, x1: f64, y1: f64, x: f64) -> f64 {
-    if y0 == y1 {
-        return y0;
-    }
-    if x0 < 1.0 || y0 < 1.0 {
-        return y0 + (y1 - y0) * ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
-    }
-    y0 * (y1 / y0).powf(((x / x0).ln() / (x1 / x0).ln()).clamp(0.0, 1.0))
-}
-
-/// Continues the growth of the last two points to position `k`.
-fn extrapolate_groups(points: &[GroupPoint], grid: &[u64], k: usize) -> i64 {
-    let last = points[k - 1].groups as f64;
-    if k < 3 || points[k - 2].groups == 0 {
-        return last as i64;
-    }
-    let before = points[k - 2].groups as f64;
-    let (x0, x1, x2) = (grid[k - 2] as f64, grid[k - 1] as f64, grid[k] as f64);
-    let slope = (last / before).ln() / (x1 / x0).ln();
-    (last * (x2 / x1).powf(slope)).round().min(x2) as i64
-}
-
-/// Monotone number with the exponent and the KEY_BITS highest bits of a sum; small sums are exact.
-fn sum_key(sum: u64) -> u64 {
-    let bits = KEY_BITS;
-    let drop = bit_width(sum).saturating_sub(bits) as u64;
-    (drop << (bits - 1)) + (sum >> drop)
-}
-
-/// Place of a sum key in the pooled distribution, 0 = at least the largest one.
-fn coordinate(scale: &[(u64, u64)], sum: f64) -> f64 {
-    let i = scale.partition_point(|p| p.0 as f64 > sum);
-    if i == 0 || scale.is_empty() {
-        return 0.0;
-    }
-    if i == scale.len() {
-        return scale[i - 1].1 as f64;
-    }
-    let ((x0, y0), (x1, y1)) = (scale[i - 1], scale[i]);
-    y0 as f64 + (y1 - y0) as f64 * ((x0 as f64 - sum) / (x0 - x1) as f64)
 }
 
 impl Statistics {
     /// Writes the statistics (encoder) or fills them (decoder).
     fn transfer<C: Coder>(&mut self, c: &mut C) {
-        let header = &mut Number::new();
-        self.num_rows = header.unsigned(c, self.num_rows);
-        self.row_error = header.unsigned(c, self.row_error);
-        self.num_levels = header.unsigned(c, self.num_levels);
-        self.code_width = header.unsigned(c, self.code_width);
-        for column in 0..N {
-            self.unique[column] = c.raw_bit(self.unique[column]);
-            self.has_zero[column] = c.raw_bit(self.has_zero[column]);
-        }
-        self.transfer_heads(c);
-        let models = &mut [Number::many(66), Number::many(66)];
-        for knots in &mut self.knots {
-            transfer_points(c, knots, models);
-        }
-        self.transfer_group_points(c);
-        self.transfer_lines(c);
-        self.scales.resize(N * N, Vec::new());
-        let models = &mut [Number::many(66), Number::many(66)];
-        for scale in &mut self.scales {
-            transfer_points(c, scale, models);
-        }
-        self.transfer_codes(c);
-    }
-
-    /// A value of another column is the recency rank of an equal earlier value, or a new value.
-    fn transfer_heads<C: Coder>(&mut self, c: &mut C) {
-        let mut recent: [Vec<(u32, u32)>; N] = Default::default(); // (label, value), latest last
-        let mut length = Number::new();
-        let (mut steps, mut ranks) = (Number::many(N), Number::many(N));
-        let (mut drops, mut values) = (Number::many(N), Number::many(N));
-        for filter in 0..N {
-            let rows = &mut self.heads[filter];
-            let count = length.unsigned(c, rows.len() as u64) as usize;
-            rows.resize(count, HeadRow::default());
-            let mut previous = u32::MAX;
-            for row in rows {
-                for column in 0..N {
-                    let value = row.values[column];
-                    if column == filter {
-                        previous -= steps[column].unsigned(c, (previous - value) as u64) as u32;
-                        (row.values[column], row.labels[column]) = (previous, previous);
-                        continue;
-                    }
-                    let seen = &mut recent[column];
-                    let rank = seen
-                        .iter()
-                        .rev()
-                        .position(|v| v.0 == row.labels[column])
-                        .map_or(0, |r| r + 1);
-                    let rank = ranks[column].unsigned(c, rank as u64) as usize;
-                    let entry = if rank == 0 {
-                        // The low bits cleared by `round_down` are not written.
-                        let drop = drops[column].unsigned(c, dropped_bits(value) as u64) as u32;
-                        (
-                            seen.len() as u32,
-                            (values[column].unsigned(c, (value >> drop) as u64) as u32) << drop,
-                        )
-                    } else {
-                        seen.remove(seen.len() - rank)
-                    };
-                    (row.labels[column], row.values[column]) = entry;
-                    seen.push(entry);
-                }
-            }
-        }
-    }
-
-    fn transfer_group_points<C: Coder>(&mut self, c: &mut C) {
-        let grid = row_grid(self.num_rows);
-        self.group_points.resize(N * N, Vec::new());
-        let (mut steps, mut errors) = (Number::new(), Number::many(64));
-        for pair in 0..N * N {
-            let points = &mut self.group_points[pair];
-            if self.unique[pair % N] {
-                points.clear();
-                continue;
-            }
-            points.resize(grid.len(), GroupPoint::default());
-            let mut last = GroupPoint::default();
-            for k in 1..grid.len() {
-                let expected = extrapolate_groups(points, &grid, k);
-                let point = points[k];
-                last = GroupPoint {
-                    groups: (expected + steps.signed(c, point.groups as i64 - expected)) as u64,
-                    too_high: errors[last.too_high as usize].unsigned(c, point.too_high as u64)
-                        as u32,
-                    too_low: errors[last.too_low as usize].unsigned(c, point.too_low as u64) as u32,
-                };
-                points[k] = last;
-            }
-        }
-    }
-
-    fn transfer_lines<C: Coder>(&mut self, c: &mut C) {
-        let grid = row_grid(self.num_rows);
-        let (mut length, mut steps, mut errors) = (Number::new(), Number::new(), Number::new());
-        for filter in 0..N {
-            let count = length.unsigned(c, self.lines[filter].len() as u64) as usize;
-            self.lines[filter].resize(count, Line::default());
-            let mut previous = 0;
-            for i in 0..count {
-                let mut line = self.lines[filter][i].clone();
-                line.rows = previous + steps.unsigned(c, line.rows.wrapping_sub(previous));
-                previous = line.rows;
-                for group in 0..N {
-                    let expected = self
-                        .interpolate_groups(filter, group, line.rows as f64, &grid)
-                        .0
-                        .round() as i64;
-                    let error = errors.signed(c, line.groups[group] as i64 - expected);
-                    line.groups[group] = (expected + error) as u64;
-                }
-                self.lines[filter][i] = line;
-            }
-        }
-    }
-
-    /// Codes are predicted from the previous level and the next looser line.
-    fn transfer_codes<C: Coder>(&mut self, c: &mut C) {
-        self.codes.resize(N * N * N, Vec::new());
-        self.windows.resize(N * N * N, [0; 2]);
-        let (mut first, mut window) = (Number::new(), Number::new());
-        let mut residuals = Number::many(100);
-        for t in 0..N * N * N {
-            let (filter, group) = (t / (N * N), t / N % N);
-            for side in 0..2 {
-                self.windows[t][side] = window.unsigned(c, self.windows[t][side] as u64) as u32;
-            }
-            let lines = self.lines_of(filter, group);
-            self.codes[t].resize(lines.len(), Vec::new());
-            let mut looser: Vec<u32> = Vec::new();
-            for (i, line) in lines.iter().enumerate().rev() {
-                if i == 0 && !self.heads[filter].is_empty() {
-                    continue; // the head gives this line
-                }
-                let count = level_ranks(line.groups[group], self.num_levels).len();
-                let codes = &mut self.codes[t][i];
-                codes.resize(count, 0);
-                let same_shape = looser.len() == count;
-                let mut last_residual = 0i64;
-                for j in 0..count {
-                    let previous = if j > 0 { codes[j - 1] as i64 } else { 0 };
-                    let expected = match (same_shape, j) {
-                        (true, 0) => looser[0] as i64,
-                        (true, _) => previous + looser[j] as i64 - looser[j - 1] as i64,
-                        (false, 0) => looser.first().map_or(0, |&v| v as i64),
-                        (false, _) => previous,
-                    };
-                    let expected = expected.max(previous);
-                    let residual = codes[j] as i64 - expected;
-                    let residual = if looser.is_empty() && j == 0 {
-                        first.signed(c, residual)
-                    } else {
-                        // A residual is about as large as the last one and as the step of the looser line.
-                        let step = if same_shape && j > 0 {
-                            looser[j] - looser[j - 1]
-                        } else {
-                            0
-                        };
-                        let size = |value: u64| bit_width(value).min(4);
-                        let context = size(last_residual.unsigned_abs()) * 5
-                            + size(step as u64)
-                            + 25 * (j == 0) as usize
-                            + 50 * same_shape as usize;
-                        residuals[context].signed(c, residual)
-                    };
-                    last_residual = residual;
-                    codes[j] = (expected + residual) as u32;
-                }
-                looser = codes.clone();
-            }
-        }
-    }
-
-    /// Lines used by a pair. Grouping by the filter column is rare and simple: every 4th line.
-    fn lines_of(&self, filter: usize, group: usize) -> Vec<Line> {
-        let lines = &self.lines[filter];
-        let last = lines.len().saturating_sub(1);
-        let keep = |i: usize| filter != group || i == 0 || (last - i) % 4 == 0;
-        (0..lines.len())
-            .filter(|&i| keep(i))
-            .map(|i| lines[i].clone())
-            .collect()
-    }
-
-    /// Rows with c > x.
-    fn rows(&self, filter: usize, x: u32) -> Bounds {
-        let knots = &self.knots[filter];
-        let i = knots.partition_point(|p| p.0 > x);
-        if i == 0 {
-            return Bounds::exact(knots[0].1);
-        }
-        if i == knots.len() {
-            return Bounds::exact(self.num_rows);
-        }
-        let ((x0, y0), (x1, y1)) = (knots[i - 1], knots[i]);
-        let guess = y0 as f64 + (y1 - y0) as f64 * ((x0 - x) as f64 / (x0 - x1) as f64);
-        let error = self.row_error as f64 / 10000.0;
-        let lower = (guess - 0.49).min(guess / (1.0 + error)) - 1e-6;
-        let upper = (guess + 0.49).max(guess / (1.0 - error)) + 1e-6;
-        Bounds::new(
-            guess,
-            lower.ceil() as u64,
-            (upper as u64).min(self.num_rows),
-        )
-    }
-
-    /// Interpolated distinct groups among the first `rows` rows, and the grid position used.
-    fn interpolate_groups(
-        &self,
-        filter: usize,
-        group: usize,
-        rows: f64,
-        grid: &[u64],
-    ) -> (f64, usize) {
-        if self.unique[group] {
-            return (rows, 0);
-        }
-        let points = &self.group_points[filter * N + group];
-        let k = grid
-            .partition_point(|&r| (r as f64) < rows)
-            .clamp(1, grid.len() - 1);
-        let (x0, x1) = (grid[k - 1] as f64, grid[k] as f64);
-        (
-            interpolate_power(
-                x0,
-                points[k - 1].groups as f64,
-                x1,
-                points[k].groups as f64,
-                rows,
-            ),
-            k,
-        )
-    }
-
-    /// Distinct groups among `rows` rows.
-    fn groups(&self, filter: usize, group: usize, rows: Bounds) -> Bounds {
-        if self.unique[group] || rows.upper == 0 {
-            return rows;
-        }
-        let (guess, k) =
-            self.interpolate_groups(filter, group, rows.guess, &row_grid(self.num_rows));
-        let point = self.group_points[filter * N + group][k];
-        let lower = (guess - error_value(point.too_high) - 1e-6).ceil().max(0.0) as u64;
-        let upper = (guess + error_value(point.too_low) + 1e-6) as u64;
-        Bounds::new(
-            guess,
-            lower.max((rows.lower > 0) as u64),
-            upper.min(rows.upper),
-        )
-    }
-}
-
-/// Points with a descending first and an ascending second number.
-fn transfer_points<C: Coder, T>(
-    c: &mut C,
-    points: &mut Vec<(T, u64)>,
-    models: &mut [Vec<Number>; 2],
-) where
-    T: Copy + Default + Into<u64> + TryFrom<u64>,
-{
-    const START: usize = 65;
-    let count = models[0][START].unsigned(c, points.len() as u64) as usize;
-    points.resize(count, (T::default(), 0));
-    let (mut x, mut y) = (0u64, 0u64);
-    let (mut x_context, mut y_context) = (START, START);
-    for (i, point) in points.iter_mut().enumerate() {
-        let x_step = if i == 0 {
-            point.0.into()
-        } else {
-            x.wrapping_sub(point.0.into())
-        };
-        let x_step = models[0][x_context].unsigned(c, x_step);
-        let y_step = models[1][y_context].unsigned(c, point.1.wrapping_sub(y));
-        x = if i == 0 {
-            x_step
-        } else {
-            x.wrapping_sub(x_step)
-        };
-        y = y.wrapping_add(y_step);
-        (x_context, y_context) = (bit_width(x_step), bit_width(y_step));
-        *point = (T::try_from(x).unwrap_or_default(), y);
-    }
-}
-
-// ---------------------------------------------------------------- surface of one (c, g, s)
-
-/// One line as a curve: share of the groups with a larger sum against the (negated) coordinate.
-struct Curve {
-    groups: u64,
-    ranks: Vec<u64>,
-    share: Vec<f64>,
-    height: Vec<f64>,
-    lowest: Vec<f64>,
-    highest: Vec<f64>,
-}
-
-impl Curve {
-    fn new(groups: u64, ranks: Vec<u64>, lowest: Vec<f64>, highest: Vec<f64>) -> Self {
-        let share = ranks
-            .iter()
-            .map(|&r| (r as f64 + 0.5) / groups as f64)
-            .collect();
-        let height = lowest
-            .iter()
-            .zip(&highest)
-            .map(|(a, b)| (a + b) / 2.0)
-            .collect();
-        Curve {
-            groups,
-            ranks,
-            share,
-            height,
-            lowest,
-            highest,
-        }
-    }
-
-    /// Share of the groups above `y`, and the distance of the two levels around it.
-    fn share_above(&self, y: f64) -> (f64, f64) {
-        let i = self.height.partition_point(|&h| h > y);
-        let one_group = 1.0 / self.groups.max(1) as f64;
-        if i == 0 {
-            return (0.0, one_group);
-        }
-        if i == self.height.len() {
-            return (1.0, one_group);
-        }
-        let (a, b) = (self.height[i - 1], self.height[i]);
-        let gap = self.share[i] - self.share[i - 1];
-        (self.share[i - 1] + gap * ((a - y) / (a - b)), gap)
-    }
-
-    /// Change of the slope around `y`, as a share of the groups: large where the curve bends.
-    fn bend(&self, y: f64) -> f64 {
-        let i = self.height.partition_point(|&h| h > y);
-        if i < 2 || i + 1 >= self.height.len() {
-            return 0.0;
-        }
-        let drop = |k: usize| self.height[k - 1] - self.height[k];
-        let slope = |k: usize| (self.share[k] - self.share[k - 1]) / drop(k).max(1.0);
-        ((slope(i + 1) - slope(i - 1)).abs() * drop(i)).min(1.0)
-    }
-
-    /// Groups that are certainly above `y`.
-    fn at_least(&self, y: f64) -> u64 {
-        match self.lowest.partition_point(|&h| h > y + 1e-9) {
-            0 => 0,
-            i => self.ranks[i - 1] + 1,
-        }
-    }
-
-    /// Groups that may be above `y`.
-    fn at_most(&self, y: f64) -> u64 {
-        let i = self.highest.partition_point(|&h| h > y - 1e-9);
-        self.ranks.get(i).copied().unwrap_or(self.groups)
-    }
-}
-
-/// SUMs per group of some head rows: the range left by the rounding.
-fn head_sums(rows: &[HeadRow], filter: usize, group: usize, sum: usize) -> Vec<(u64, u64)> {
-    let mut sums: Vec<(u32, u64, u64)> = Vec::new();
-    for row in rows {
-        let lowest = row.values[sum] as u64;
-        let dropped = if sum == filter {
-            0
-        } else {
-            dropped_bits(row.values[sum])
-        };
-        let highest = lowest + (1 << dropped) - 1;
-        match sums.iter_mut().find(|s| s.0 == row.labels[group]) {
-            Some(s) => (s.1, s.2) = (s.1 + lowest, s.2 + highest),
-            None => sums.push((row.labels[group], lowest, highest)),
-        }
-    }
-    sums.sort_unstable_by_key(|s| std::cmp::Reverse(s.1));
-    sums.iter().map(|s| (s.1, s.2)).collect()
-}
-
-struct Surface<'a> {
-    rows: Vec<u64>,
-    curves: Vec<Curve>,
-    scale: &'a [(u64, u64)],
-}
-
-impl<'a> Surface<'a> {
-    fn new(statistics: &'a Statistics, filter: usize, group: usize, sum: usize) -> Self {
-        let scale = &statistics.scales[group * N + sum];
-        let lines = statistics.lines_of(filter, group);
-        let width = statistics.code_width as f64;
-        let head = &statistics.heads[filter];
-        let codes = &statistics.codes[triple(filter, group, sum)];
-        let curves = lines
-            .iter()
-            .zip(codes)
-            .enumerate()
-            .map(|(i, (line, codes))| {
-                if i == 0 && !head.is_empty() {
-                    let sums = head_sums(head, filter, group, sum);
-                    let lowest = sums
-                        .iter()
-                        .map(|s| -coordinate(scale, sum_key(s.0) as f64))
-                        .collect();
-                    let highest = sums
-                        .iter()
-                        .map(|s| -coordinate(scale, sum_key(s.1) as f64))
-                        .collect();
-                    let count = sums.len() as u64;
-                    return Curve::new(count, (0..count).collect(), lowest, highest);
-                }
-                let groups = line.groups[group];
-                let lowest = codes
-                    .iter()
-                    .map(|&code| -(code as f64 + 1.0) * width)
-                    .collect();
-                let highest = codes.iter().map(|&code| -(code as f64) * width).collect();
-                Curve::new(
-                    groups,
-                    level_ranks(groups, statistics.num_levels),
-                    lowest,
-                    highest,
-                )
-            });
-        Surface {
-            curves: curves.collect(),
-            rows: lines.iter().map(|l| l.rows).collect(),
-            scale,
-        }
-    }
-
-    /// Groups with SUM > y, and the typical error of the guess.
-    fn estimate(&self, rows: Bounds, groups: Bounds, y: u64) -> (Bounds, f64) {
-        // Between the sums y and y + 1 if their keys differ, so both bounds are strict.
-        let y = -coordinate(self.scale, (sum_key(y) + sum_key(y + 1)) as f64 / 2.0);
-        // More rows never shrink a sum: stricter lines bound from below, looser ones from above.
-        let stricter = self.rows.partition_point(|&r| r <= rows.lower);
-        let looser = self.rows.partition_point(|&r| r < rows.upper);
-        let mut lower = if stricter > 0 {
-            self.curves[stricter - 1].at_least(y)
-        } else {
-            0
-        };
-        let mut upper = self
-            .curves
-            .get(looser)
-            .map_or(groups.upper, |c| c.at_most(y))
-            .min(groups.upper);
-        if groups.upper > SAMPLED_GROUPS as u64 {
-            // The sums of these lines come from a sample of the groups.
-            let slack = groups.upper / 50;
-            lower = lower.saturating_sub(slack);
-            upper = (upper + slack).min(groups.upper);
-        }
-
-        let i = self
-            .rows
-            .partition_point(|&r| (r as f64) < rows.guess)
-            .min(self.rows.len() - 1);
-        let (below, above) = (&self.curves[i.saturating_sub(1)], &self.curves[i]);
-        let weight = if i == 0 {
-            1.0
-        } else {
-            let (r0, r1) = (self.rows[i - 1] as f64, self.rows[i] as f64);
-            ((rows.guess.max(1.0) / r0).ln() / (r1 / r0).ln()).clamp(0.0, 1.0)
-        };
-        let ((share0, gap0), (share1, gap1)) = (below.share_above(y), above.share_above(y));
-        let total = groups.guess;
-        let bounds = Bounds::new((share0 + (share1 - share0) * weight) * total, lower, upper);
-
-        // Typical error, fitted on synthetic tables; the build scales it for every triple.
-        let between = (share0 - share1).abs() * total;
-        let middle = if i == 0 {
-            1.0
-        } else {
-            4.0 * weight * (1.0 - weight)
-        };
-        let error = 0.95
-            + between * (0.02 + 0.21 * middle)
-            + total * (0.045 * gap0.min(gap1) + 0.02 * gap0.max(gap1))
-            + total * 0.05 * below.bend(y).max(above.bend(y))
-            + 0.24 * (groups.upper - groups.lower) as f64
-            + 0.04 * (bounds.upper - bounds.lower) as f64
-            + 0.02 * bounds.guess;
-        (bounds, error)
-    }
-}
-
-/// Narrows the bounds to a window around the guess.
-fn apply_window((bounds, error): (Bounds, f64), window: [u32; 2]) -> (u64, u64) {
-    let factor = |code: u32| {
-        if code == 0 {
-            f64::INFINITY
-        } else {
-            4.0 * 0.8f64.powi(code as i32 - 1)
-        }
-    };
-    let lower =
-        ((bounds.guess - error * factor(window[0])).ceil().max(0.0) as u64).max(bounds.lower);
-    let upper = ((bounds.guess + error * factor(window[1])) as u64).min(bounds.upper);
-    if lower > upper {
-        let guess = (bounds.guess.round() as u64).clamp(bounds.lower, bounds.upper);
-        return (guess, guess);
-    }
-    (lower, upper)
-}
-
-// ---------------------------------------------------------------- build
-
-const SAMPLED_GROUPS: usize = 8192;
-const HEAD_ROWS: usize = 128;
-const MAX_LINES: usize = 20;
-const TRAINING_FILTERS: usize = 48;
-const TRAINING_SUMS: usize = 12;
-const MAX_WINDOW: u32 = 16;
-/// Space kept free for the error windows, which are fitted last.
-const WINDOW_BYTES: usize = 128;
-
-/// Row errors in 1/10000; the larger ones are only for tables that do not fit otherwise.
-const ROW_ERRORS: [u64; 4] = [40, 100, 400, 1000];
-/// (code width, scale error): precise sums with a small grid or coarse sums with a large grid.
-const PRECISIONS: [(u64, f64); 3] = [(16, 5.0), (32, 10.0), (64, 20.0)];
-/// (lines, levels), largest first.
-const GRIDS: [(usize, u64); 12] = [
-    (20, 24),
-    (20, 20),
-    (18, 18),
-    (16, 16),
-    (14, 16),
-    (14, 14),
-    (12, 14),
-    (12, 12),
-    (10, 10),
-    (8, 8),
-    (5, 6),
-    (2, 3),
-];
-
-struct Random(u64);
-
-impl Random {
-    /// Uniform in 0..1 (xorshift).
-    fn next(&mut self) -> f64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 11) as f64 / (1u64 << 53) as f64
-    }
-}
-
-/// One column: rows from the largest to the smallest value, dense value ids, distinct values
-/// with the number of rows that are at least as large.
-struct SortedColumn {
-    order: Vec<u32>,
-    ids: Vec<u32>,
-    values: Vec<(u32, usize)>,
-}
-
-impl SortedColumn {
-    fn new(column: &[u32]) -> Self {
-        let mut keys: Vec<u64> = column
-            .iter()
-            .zip(0u64..)
-            .map(|(&v, row)| (!v as u64) << 32 | row)
-            .collect();
-        keys.sort_unstable();
-        let order: Vec<u32> = keys.iter().map(|&key| key as u32).collect();
-        let mut ids = vec![0; column.len()];
-        let mut values: Vec<(u32, usize)> = Vec::new();
-        for (i, &row) in order.iter().enumerate() {
-            let value = column[row as usize];
-            match values.last_mut() {
-                Some(last) if last.0 == value => last.1 = i + 1,
-                _ => values.push((value, i + 1)),
-            }
-            ids[row as usize] = values.len() as u32 - 1;
-        }
-        SortedColumn { order, ids, values }
-    }
-
-    /// Index of the first distinct value with at least `rows` rows.
-    fn value_at(&self, rows: usize) -> usize {
-        self.values
-            .partition_point(|v| v.1 < rows)
-            .min(self.values.len() - 1)
-    }
-
-    /// Smallest x that keeps exactly the rows up to value `i`.
-    fn smallest_x(&self, i: usize) -> u32 {
-        self.values.get(i + 1).map_or(0, |v| v.0)
-    }
-}
-
-/// Fewest knots whose segments stay within the error of every point: a segment grows while
-/// some slope from its start still passes all tolerance intervals.
-fn fit_segments<T: Copy + Into<u64>>(
-    points: &[(T, u64)],
-    relative: f64,
-    absolute: f64,
-) -> Vec<(T, u64)> {
-    let mut knots = vec![points[0]];
-    let mut next = 1;
-    while next < points.len() {
-        let (x0, y0) = knots[knots.len() - 1];
-        let (mut low, mut high) = (f64::NEG_INFINITY, f64::INFINITY);
-        let mut best = (next, points[next]);
-        for (i, &(x, y)) in points.iter().enumerate().skip(next) {
-            let distance = (x0.into() - x.into()) as f64;
-            let error = absolute.max(relative * y as f64);
-            low = low.max((y as f64 - error - y0 as f64) / distance);
-            high = high.min((y as f64 + error - y0 as f64) / distance);
-            if low > high {
-                break;
-            }
-            let first = ((y0 as f64 + low * distance).ceil() as u64).max(y0);
-            let last = (y0 as f64 + high * distance).floor();
-            if last >= first as f64 {
-                best = (i, (x, y.clamp(first, last as u64)));
-            }
-        }
-        knots.push(best.1);
-        next = best.0 + 1;
-    }
-    knots
-}
-
-/// A training query (x, y) with its true answer.
-struct Training {
-    x: u32,
-    y: u64,
-    answer: f64,
-}
-
-/// Raw material of the surfaces of one triple.
-#[derive(Default)]
-struct Samples {
-    /// [line]: sums in descending order; a sample when there are many groups.
-    sums: Vec<Vec<u64>>,
-    training: Vec<Training>,
-}
-
-struct Builder {
-    columns: Vec<SortedColumn>,
-    base: Statistics,
-    samples: Vec<Samples>,
-    pools: Vec<Vec<u64>>,
-}
-
-impl Builder {
-    fn new(table: &Table) -> Self {
-        let columns: Vec<SortedColumn> =
-            table.columns.iter().map(|c| SortedColumn::new(c)).collect();
-        let num_rows = table.num_rows();
-        let mut base = Statistics {
-            num_rows: num_rows as u64,
-            ..Default::default()
-        };
-        let mut labels: [HashMap<u32, u32>; N] = Default::default();
-        for (c, column) in columns.iter().enumerate() {
-            base.unique[c] = column.values.len() == num_rows;
-            base.has_zero[c] = column.values[column.values.len() - 1].0 == 0;
-            let head = column.values.partition_point(|v| v.1 <= HEAD_ROWS);
-            let head_rows = if head == 0 {
-                0
-            } else {
-                column.values[head - 1].1
-            };
-            for &row in &column.order[..head_rows] {
-                let mut head_row = HeadRow::default();
-                for k in 0..N {
-                    let value = table.columns[k][row as usize];
-                    if k == c {
-                        (head_row.values[k], head_row.labels[k]) = (value, value);
-                        continue;
-                    }
-                    let next = labels[k].len() as u32;
-                    let drop = dropped_bits(value);
-                    head_row.values[k] = value >> drop << drop;
-                    head_row.labels[k] = *labels[k].entry(value).or_insert(next);
-                }
-                base.heads[c].push(head_row);
-            }
-            base.lines[c] = line_positions(column, head_rows, num_rows);
-        }
-        let samples = (0..N * N * N).map(|_| Samples::default()).collect();
-        let mut builder = Builder {
-            columns,
-            base,
-            samples,
-            pools: vec![Vec::new(); N * N],
-        };
-        for filter in 0..N {
-            builder.scan(table, filter);
-        }
-        for pool in &mut builder.pools {
-            pool.sort_unstable_by(|a, b| b.cmp(a));
-        }
-        builder
-    }
-
-    /// Adds the rows in filter order and samples the sums at every line and training filter.
-    fn scan(&mut self, table: &Table, filter: usize) {
-        let column = &self.columns[filter];
-        let num_rows = column.order.len();
-        let head_rows = self.base.heads[filter].len();
-        let rows: Vec<[u32; N]> = column
-            .order
-            .iter()
-            .map(|&row| std::array::from_fn(|c| table.columns[c][row as usize]))
-            .collect();
-
-        // Filters as rows and x: half of them uniform, half log-uniform in the rows kept.
-        let mut random = Random(88172645463325252 + filter as u64);
-        let mut filters: Vec<(usize, u32)> = Vec::new();
-        for i in 0..TRAINING_FILTERS {
-            let share = random.next();
-            let rows = if i % 2 == 0 {
-                (num_rows as f64).powf(share)
-            } else {
-                num_rows as f64 * share
-            };
-            let value = column.value_at(rows as usize);
-            if column.values[value].1 > head_rows {
-                filters.push((column.values[value].1, column.smallest_x(value)));
-            }
-        }
-        filters.sort_unstable();
-        filters.dedup();
-
+        let mut models = Models::new();
+        self.transfer_columns(c, &mut models);
+        self.resize();
         for group in 0..N {
-            let ids = &self.columns[group].ids;
-            let num_groups = self.columns[group].values.len();
-            let mut counted = vec![false; num_groups];
-            let mut sums = vec![[0u64; N]; num_groups];
-            // Groups are dropped by hash whenever too many are followed, so strict lines are exact.
-            let mut followed: Vec<u32> = Vec::new();
-            let mut limit = u32::MAX;
-            let hash = |id: u32| id.wrapping_mul(0x9E37_79B1) ^ 0x5bd1_e995;
-            let mut groups = 0u64;
-            let (mut next_line, mut next_filter) = (0, 0);
-            let mut done = 0;
-            while next_line < self.base.lines[filter].len() || next_filter < filters.len() {
-                let line = self.base.lines[filter]
-                    .get(next_line)
-                    .map_or(num_rows, |l| l.rows as usize);
-                let stop = filters.get(next_filter).map_or(num_rows, |f| f.0).min(line);
-                for i in done..stop {
-                    let id = ids[column.order[i] as usize];
-                    let is_new = !counted[id as usize];
-                    if is_new {
-                        counted[id as usize] = true;
-                        groups += 1;
-                    }
-                    if hash(id) > limit {
-                        continue;
-                    }
-                    if is_new {
-                        followed.push(id);
-                        while followed.len() > 2 * SAMPLED_GROUPS {
-                            limit /= 2;
-                            followed.retain(|&id| hash(id) <= limit);
-                        }
-                    }
-                    for (sum, &value) in sums[id as usize].iter_mut().zip(&rows[i]) {
-                        *sum += value as u64;
-                    }
-                }
-                done = stop;
-                let is_line = next_line < self.base.lines[filter].len() && line == stop;
-                if is_line {
-                    self.base.lines[filter][next_line].groups[group] = groups;
-                    next_line += 1;
-                }
-                let is_filter = next_filter < filters.len() && filters[next_filter].0 == stop;
-                for sum in 0..N {
-                    let samples = &mut self.samples[triple(filter, group, sum)];
-                    let mut values: Vec<u64> =
-                        followed.iter().map(|&id| sums[id as usize][sum]).collect();
-                    if is_filter {
-                        for _ in 0..TRAINING_SUMS {
-                            let i = (random.next() * values.len() as f64) as usize;
-                            let y = values[i]
-                                .saturating_sub((random.next() < 0.5) as u64)
-                                .max(1);
-                            let above = values.iter().filter(|&&v| v > y).count();
-                            let answer =
-                                (above as f64 / values.len() as f64 * groups as f64).round();
-                            samples.training.push(Training {
-                                x: filters[next_filter].1,
-                                y,
-                                answer,
-                            });
-                        }
-                    }
-                    if is_line {
-                        values.sort_unstable_by(|a, b| b.cmp(a));
-                        let pooled = values.len().min(256);
-                        self.pools[group * N + sum].extend(
-                            (0..pooled).map(|i| sum_key(values[i * values.len() / pooled])),
-                        );
-                        samples.sums.push(values);
-                    }
-                }
-                next_filter += is_filter as usize;
-            }
+            self.transfer_group(c, &mut models, group);
+        }
+        self.transfer_windows(c);
+    }
+
+    fn resize(&mut self) {
+        self.chunks.resize(N * N, Vec::new());
+        self.line_groups.resize(N * N, Vec::new());
+        self.y_marks.resize(N * N, Vec::new());
+        self.grid.resize(N * N * N, Vec::new());
+    }
+
+    fn transfer_columns<C: Coder>(&mut self, c: &mut C, models: &mut Models) {
+        self.num_rows = models.header.unsigned(c, self.num_rows as u64) as u32;
+        self.max_chunks = models.header.unsigned(c, self.max_chunks as u64) as u32;
+        for col in 0..N {
+            self.min[col] = models.header.unsigned(c, self.min[col] as u64) as u32;
+            self.distinct_count[col] =
+                models.header.unsigned(c, self.distinct_count[col] as u64) as u32;
+            let few = self.distinct_count[col] as usize <= NUM_VALUES;
+            let size = if few {
+                self.distinct_count[col] as usize
+            } else {
+                0
+            };
+            transfer_sorted(
+                c,
+                &mut models.distinct_values,
+                &mut self.distinct_values[col],
+                size,
+                false,
+            );
+            transfer_sorted(
+                c,
+                &mut models.row_counts,
+                &mut self.row_counts[col],
+                size,
+                true,
+            );
+            let num_marks = models.header.unsigned(c, self.x_marks[col].len() as u64) as usize;
+            transfer_sorted(
+                c,
+                &mut models.x_marks,
+                &mut self.x_marks[col],
+                num_marks,
+                false,
+            );
         }
     }
 
-    /// Heads, row counts and group counts; the surfaces are added by `add_surfaces`.
-    fn counts(&self, row_error: u64) -> Statistics {
-        let mut result = Statistics {
-            row_error,
-            ..self.base.clone()
-        };
+    /// Chunks and line counts of a group column, then its y marks and grids for every sum.
+    fn transfer_group<C: Coder>(&mut self, c: &mut C, models: &mut Models, group: usize) {
         for filter in 0..N {
-            self.add_rows_and_groups(&mut result, filter);
+            let size = self.num_chunks(group);
+            transfer_sorted(
+                c,
+                &mut models.chunks,
+                &mut self.chunks[pair(filter, group)],
+                size,
+                false,
+            );
+            let size = self.x_marks[filter].len() + 1;
+            transfer_sorted(
+                c,
+                &mut models.line_groups,
+                &mut self.line_groups[pair(filter, group)],
+                size,
+                true,
+            );
         }
-        result
-    }
-
-    /// Adds the surfaces of one grid, still without the error windows.
-    fn add_surfaces(
-        &self,
-        counts: &Statistics,
-        grid: (usize, u64),
-        precision: (u64, f64),
-    ) -> Statistics {
-        let ((num_lines, num_levels), (code_width, scale_error)) = (grid, precision);
-        let mut result = Statistics {
-            num_levels,
-            code_width,
-            ..counts.clone()
-        };
-        result.scales = self
-            .pools
-            .iter()
-            .map(|pool| pool_scale(pool, scale_error))
-            .collect();
-        let kept: Vec<Vec<usize>> = self
-            .base
-            .lines
-            .iter()
-            .map(|lines| thin_out(lines.len(), num_lines))
-            .collect();
-        for filter in 0..N {
-            result.lines[filter] = kept[filter]
-                .iter()
-                .map(|&i| self.base.lines[filter][i].clone())
-                .collect();
-        }
-        for t in 0..N * N * N {
-            let (filter, group) = (t / (N * N), t / N % N);
-            let scale = &result.scales[t % (N * N)];
-            let lines = result.lines_of(filter, group);
-            let mut codes: Vec<Vec<u32>> = Vec::new();
-            for &i in &kept[filter] {
-                if lines
-                    .get(codes.len())
-                    .is_none_or(|l| l.rows != self.base.lines[filter][i].rows)
-                {
-                    continue; // a line that this pair does not use
-                }
-                if i == 0 && !result.heads[filter].is_empty() {
-                    codes.push(Vec::new());
-                    continue;
-                }
-                let sums = &self.samples[t].sums[i];
-                let groups = self.base.lines[filter][i].groups[group];
-                let sum_at = |rank: u64| sums[(rank as usize * sums.len()) / groups as usize];
-                let ranks = level_ranks(groups, num_levels);
-                codes.push(
-                    ranks
-                        .iter()
-                        .map(|&r| {
-                            (coordinate(scale, sum_key(sum_at(r)) as f64) / code_width as f64)
-                                as u32
-                        })
-                        .collect(),
+        for sum in 0..N {
+            let marks = &mut self.y_marks[group * N + sum];
+            let num_marks = models.header.unsigned(c, marks.len() as u64) as usize;
+            transfer_sorted(c, &mut models.y_marks, marks, num_marks, true);
+            for filter in 0..N {
+                let lines = &self.line_groups[pair(filter, group)];
+                let counts = &mut self.grid[triple(filter, group, sum)];
+                transfer_grid(
+                    c,
+                    models,
+                    counts,
+                    lines,
+                    line_step(filter, group),
+                    num_marks,
                 );
             }
-            result.codes.push(codes);
         }
-        result.windows = vec![[0; 2]; N * N * N];
-        result
     }
 
-    fn add_rows_and_groups(&self, result: &mut Statistics, filter: usize) {
-        let column = &self.columns[filter];
-        let head = result.heads[filter].len();
-        // The count is constant between two values: keep both ends of every step.
-        let mut points: Vec<(u32, u64)> = Vec::new();
-        if head == 0 {
-            points.push((column.values[0].0, 0));
-        }
-        for (i, &(value, rows)) in column.values.iter().enumerate() {
-            if value == 0 || rows < head {
-                continue;
-            }
-            points.push((value - 1, rows as u64));
-            if column.smallest_x(i) < value - 1 {
-                points.push((column.smallest_x(i), rows as u64));
-            }
-        }
-        if points.is_empty() {
-            points.push((0, result.num_rows));
-        }
-        result.knots[filter] = fit_segments(&points, result.row_error as f64 / 10000.0, 0.49);
-
-        let grid = row_grid(result.num_rows);
-        for group in 0..N {
-            result.group_points.resize(N * N, Vec::new());
-            if result.unique[group] {
-                continue;
-            }
-            let ids = &self.columns[group].ids;
-            let mut seen = vec![false; self.columns[group].values.len()];
-            let mut counts = vec![0u32; column.order.len() + 1];
-            for (i, &row) in column.order.iter().enumerate() {
-                let id = ids[row as usize] as usize;
-                counts[i + 1] = counts[i] + !seen[id] as u32;
-                seen[id] = true;
-            }
-            let pair = filter * N + group;
-            let point = |&rows: &u64| GroupPoint {
-                groups: counts[rows as usize] as u64,
-                ..Default::default()
-            };
-            result.group_points[pair] = grid.iter().map(point).collect();
-
-            let mut errors = vec![(0f64, 0f64); grid.len()];
-            let mut next = 0;
-            for (i, &(value, rows)) in column.values.iter().enumerate() {
-                if value == 0 || rows < head || rows < next {
-                    continue;
+    fn transfer_windows<C: Coder>(&mut self, c: &mut C) {
+        self.windows.resize(N * N * N * 2, [0; 2]);
+        for window in &mut self.windows {
+            for level in window {
+                let mut value = 0;
+                for bit in (0..4).rev() {
+                    value = value << 1 | c.raw_bit(*level >> bit & 1 == 1) as u8;
                 }
-                next = rows + rows / 20_000; // large tables: check every 0.005 %
-                // Every x between these two gives the same count and a guess between their guesses.
-                let guess = |x| {
-                    result.interpolate_groups(filter, group, result.rows(filter, x).guess, &grid)
-                };
-                let (first, last) = (guess(value - 1), guess(column.smallest_x(i)));
-                let count = counts[rows] as f64;
-                for error in &mut errors[first.1..=last.1] {
-                    *error = (error.0.max(last.0 - count), error.1.max(count - first.0));
-                }
-            }
-            for (point, error) in result.group_points[pair].iter_mut().zip(errors) {
-                (point.too_high, point.too_low) = (error_code(error.0), error_code(error.1));
+                *level = value;
             }
         }
     }
 
-    /// Chooses the window factors with the best score on the training queries of every triple.
-    /// Returns the total score.
-    fn fit_windows(&self, result: &mut Statistics) -> f64 {
-        let mut total = 0.0;
-        for t in 0..N * N * N {
-            let (filter, group, sum) = (t / (N * N), t / N % N, t % N);
-            let surface = Surface::new(result, filter, group, sum);
-            let estimates: Vec<((Bounds, f64), f64)> = self.samples[t]
-                .training
-                .iter()
-                .map(|q| {
-                    let rows = result.rows(filter, q.x);
-                    (
-                        surface.estimate(rows, result.groups(filter, group, rows), q.y),
-                        q.answer,
-                    )
-                })
-                .collect();
-            let score = |window| -> f64 {
-                estimates
-                    .iter()
-                    .map(|&(estimate, answer)| score(answer, apply_window(estimate, window)))
-                    .sum()
-            };
-            let mut window = [5, 5];
-            let mut best = f64::MIN;
-            for side in [0, 1, 0, 1] {
-                let mut candidate = window;
-                for code in 0..MAX_WINDOW {
-                    candidate[side] = code;
-                    let value = score(candidate);
-                    if value > best {
-                        (best, window[side]) = (value, code);
-                    }
-                }
-            }
-            result.windows[t] = window;
-            total += best;
-        }
-        total
+    /// Number of chunks of a group column. A unique group column answers the filter queries,
+    /// so a long list is worth its space there.
+    fn num_chunks(&self, group: usize) -> usize {
+        let groups = self.distinct_count[group] as usize;
+        let limit = if groups == self.num_rows as usize {
+            UNIQUE_CHUNKS
+        } else {
+            NUM_CHUNKS
+        };
+        groups.min(self.max_chunks as usize).min(limit)
     }
 }
 
-/// Score of the contest for one query.
-fn score(answer: f64, (lower, upper): (u64, u64)) -> f64 {
+/// The grid of one (filter, group, sum): `num_marks` counts for every stored line. A count lies
+/// between the count of the line before (fewer rows) and of the mark before (smaller y), so only
+/// the distance to the first of them is written.
+fn transfer_grid<C: Coder>(
+    c: &mut C,
+    models: &mut Models,
+    counts: &mut Vec<u32>,
+    line_groups: &[u32],
+    step: usize,
+    num_marks: usize,
+) {
+    counts.resize(((line_groups.len() - 1) / step + 1) * num_marks, 0);
+    let mut at = 0;
+    let mut groups_before = 0u32; // all groups of the line before
+    let mut line = (line_groups.len() - 1) % step;
+    while line < line_groups.len() {
+        let all_groups = count_code(line_groups[line]);
+        let (mut high, mut high_before) = (all_groups, groups_before);
+        for _ in 0..num_marks {
+            let low = if line >= step {
+                counts[at - num_marks]
+            } else {
+                0
+            };
+            let max = high.saturating_sub(low);
+            // How much the line before fell between the same two marks: this line often does the same.
+            let fall = if line >= step {
+                high_before.saturating_sub(low)
+            } else {
+                0
+            };
+            let above = counts[at].saturating_sub(low) as u64;
+            let above = if max == 0 {
+                0
+            } else if max < MAX_SMALL {
+                let context = max.min(15) * 16 + fall.min(15);
+                models.small_counts[context as usize].unsigned(c, above) as u32
+            } else {
+                models.large_counts.unsigned(c, above) as u32
+            };
+            counts[at] = low + above;
+            high = counts[at];
+            high_before = low;
+            at += 1;
+        }
+        groups_before = all_groups;
+        line += step;
+    }
+}
+
+// ---------------------------------------------------------------- estimate
+
+/// What the statistics say about a query: the answer lies in `lower..=upper`, `guess` is
+/// found by interpolation.
+struct Range {
+    lower: u32,
+    upper: u32,
+    guess: f64,
+}
+
+/// Monotone cubic interpolation between points 1 and 2 of four points; the outer points only
+/// give the slopes (Fritsch-Carlson), so the curve never overshoots.
+fn interpolate(xs: &[f64; 4], ys: &[f64; 4], has_first: bool, has_last: bool, x: f64) -> f64 {
+    let width = xs[2] - xs[1];
+    if width <= 0.0 {
+        return ys[1];
+    }
+    let middle = (ys[2] - ys[1]) / width;
+    let slope = |from: usize| {
+        let (width_a, width_b) = (xs[from + 1] - xs[from], xs[from + 2] - xs[from + 1]);
+        let slope_a = (ys[from + 1] - ys[from]) / width_a;
+        let slope_b = (ys[from + 2] - ys[from + 1]) / width_b;
+        if slope_a * slope_b <= 0.0 {
+            return 0.0;
+        }
+        let (weight_a, weight_b) = (2.0 * width_b + width_a, width_b + 2.0 * width_a);
+        (weight_a + weight_b) / (weight_a / slope_a + weight_b / slope_b)
+    };
+    let start = if has_first { slope(0) } else { middle };
+    let end = if has_last { slope(1) } else { middle };
+    let t = (x - xs[1]) / width;
+    ys[1]
+        + width
+            * t
+            * (start + t * (3.0 * middle - 2.0 * start - end + t * (start + end - 2.0 * middle)))
+}
+
+impl Statistics {
+    /// Whether the grid has a line for exactly this x, so that nothing is guessed between lines.
+    fn on_line(&self, filter: usize, group: usize, x: u32) -> bool {
+        let marks = &self.x_marks[filter];
+        let step = line_step(filter, group);
+        let mut stored = (marks.len() % step..marks.len()).step_by(step);
+        stored.any(|i| marks[i] == x) || x as u64 + 1 == self.min[filter] as u64
+    }
+
+    /// The range that is guaranteed to hold the answer, and a guess inside it.
+    fn find_range(&self, query: &Query) -> Range {
+        let (filter, group, sum) = (query.filter_column, query.group_column, query.sum_column);
+        let (x, y) = (query.filter_constant, query.having_constant);
+        let num_groups = self.distinct_count[group];
+        let values = &self.chunks[pair(filter, group)];
+        let at = |k: usize| position(k as f64, num_groups as f64, values.len() as f64);
+
+        // Chunks: the groups whose largest filter value is above x.
+        let chunk = values.partition_point(|&v| v > x);
+        if chunk == 0 {
+            return Range {
+                lower: 0,
+                upper: 0,
+                guess: 0.0,
+            };
+        }
+        let mut upper = if chunk < values.len() {
+            at(chunk)
+        } else {
+            num_groups
+        };
+        let mut lower = if self.min[sum] as u64 > y {
+            at(chunk - 1) + 1
+        } else {
+            0
+        };
+
+        // Columns with few values know their row counts exactly.
+        let distinct = &self.distinct_values[filter];
+        if !distinct.is_empty() {
+            let passing = distinct.partition_point(|&v| v > x);
+            let rows = if passing == 0 {
+                0
+            } else {
+                self.row_counts[filter][passing - 1]
+            };
+            upper = upper.min(rows);
+            if num_groups == self.num_rows && lower > 0 {
+                lower = rows;
+            }
+        }
+
+        // The grid: a line with fewer rows and a mark with a larger y give a lower bound,
+        // a line with more rows and a mark with a smaller y give an upper bound.
+        let y_marks = &self.y_marks[group * N + sum];
+        let counts = &self.grid[triple(filter, group, sum)];
+        let num_marks = y_marks.len();
+        let code = sum_code(y);
+        // A mark counts the groups with a larger code, which equals "SUM > y" only if y is the
+        // last sum of its code.
+        let last_of_code = sum_code(y + 1) != code;
+        let easiest = if last_of_code {
+            code
+        } else {
+            code.saturating_sub(1)
+        };
+        let num_easier = y_marks.partition_point(|&mark| mark <= easiest);
+        let harder = y_marks.partition_point(|&mark| mark < code);
+
+        let x_marks = &self.x_marks[filter];
+        let line_groups = &self.line_groups[pair(filter, group)];
+        let step = line_step(filter, group);
+        let cell = |line: usize, mark: usize| counts[line / step * num_marks + mark];
+        for line in 0..=x_marks.len() {
+            let stored = (x_marks.len() - line) % step == 0;
+            if line == x_marks.len() || x_marks[line] <= x {
+                upper = upper.min(line_groups[line]);
+                if stored && num_easier > 0 {
+                    upper = upper.min(smallest_count(cell(line, num_easier - 1) + 1) - 1);
+                }
+            }
+            if line < x_marks.len() && x_marks[line] >= x {
+                if self.min[sum] as u64 > y {
+                    lower = lower.max(line_groups[line]);
+                }
+                if stored && harder < num_marks {
+                    lower = lower.max(smallest_count(cell(line, harder)));
+                }
+            }
+        }
+        let lower = lower.min(upper);
+
+        // The guess lies between the corners of the grid cell around x and y. The place of x
+        // comes from the groups that pass the filter, the place of y from the logarithm of the sums.
+        let groups = if chunk < values.len() {
+            let (from, to) = (at(chunk - 1) as f64 + 1.0, at(chunk) as f64);
+            let (above, below) = (values[chunk - 1], values[chunk]);
+            from + (to - from) * (above - x) as f64 / (above - below) as f64
+        } else {
+            num_groups as f64
+        };
+        let mut line = x_marks.partition_point(|&mark| mark > x);
+        line += (x_marks.len() - line) % step; // the next stored line
+        let groups_before = if line >= step {
+            line_groups[line - step] as f64
+        } else {
+            0.0
+        };
+        let groups_after = line_groups[line] as f64;
+        let x_place = if groups_after > groups_before {
+            ((groups - groups_before) / (groups_after - groups_before)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        // y lies between the marks `next - 1` and `next`; mark -1 stands for y = 0 and the counts
+        // after the last mark are 0.
+        let (next, num_marks) = (num_easier as i64, num_marks as i64);
+        let mark_place = |mark: i64| {
+            let sum_after = |mark: i64| smallest_sum(y_marks[mark as usize] + 1) as f64;
+            let last = if num_marks > 0 {
+                sum_after(num_marks - 1)
+            } else {
+                0.0
+            };
+            let sum = match mark {
+                ..0 => 0.0,
+                m if m < num_marks => sum_after(m),
+                _ => 2.0 * last + 1.0,
+            };
+            (1.0 + sum).ln()
+        };
+        let (has_first, has_last) = (next > 0, next < num_marks);
+        let places = [
+            if has_first { mark_place(next - 2) } else { 0.0 },
+            mark_place(next - 1),
+            mark_place(next),
+            if has_last { mark_place(next + 1) } else { 0.0 },
+        ];
+        let y_place = (y as f64 + 1.0).ln().max(places[1]).min(places[2]);
+
+        // Number of groups on a stored line with SUM above the mark, as the middle of its count code.
+        let count = |line: usize, mark: i64| -> f64 {
+            if mark < 0 {
+                return line_groups[line] as f64;
+            }
+            if mark >= num_marks {
+                return 0.0;
+            }
+            let code = counts[line / step * num_marks as usize + mark as usize];
+            (smallest_count(code) as f64 + smallest_count(code + 1) as f64 - 1.0) / 2.0
+        };
+        let count_at = |line: usize| {
+            let counts = [
+                if has_first {
+                    count(line, next - 2)
+                } else {
+                    0.0
+                },
+                count(line, next - 1),
+                count(line, next),
+                if has_last { count(line, next + 1) } else { 0.0 },
+            ];
+            interpolate(&places, &counts, has_first, has_last, y_place)
+        };
+        let stricter = if line >= step {
+            count_at(line - step)
+        } else {
+            0.0
+        };
+        let guess = stricter + (count_at(line) - stricter) * x_place;
+        let guess = guess.max(lower as f64).min(upper as f64);
+        Range {
+            lower,
+            upper,
+            guess,
+        }
+    }
+}
+
+/// The answer between the guaranteed bounds, moved from the guess towards them by the levels of
+/// the window: level 0 is the guess itself, the last level is the guaranteed bound.
+fn apply_window(range: &Range, window: [u8; 2]) -> (u64, u64) {
+    // A y that comes from the sum of a group counts at least that group.
+    let least = range.lower.max(range.upper.min(1)) as f64;
+    let most = range.upper as f64;
+    let guess = range.guess.max(least).min(most);
+    let reach = |level: u8| (level as f64 / (WINDOW_LEVELS - 1) as f64).powi(2);
+    let lower = guess - (guess - least) * reach(window[0]);
+    let upper = guess + (most - guess) * reach(window[1]);
+    (lower.round() as u64, upper.round() as u64)
+}
+
+/// Score of the contest for one query that is hit, and `-miss_penalty` for a miss.
+fn contest_score(answer: f64, (lower, upper): (u64, u64), miss_penalty: f64) -> f64 {
     if answer < lower as f64 || answer > upper as f64 {
-        return 0.0;
+        return -miss_penalty;
     }
     1.0 + (answer + 1.0) / (answer + 1.0 + (upper - lower) as f64)
 }
 
-/// Row counts of the lines: the head, a mix of geometric and quadratic steps, all rows.
-fn line_positions(column: &SortedColumn, head_rows: usize, num_rows: usize) -> Vec<Line> {
-    let start = head_rows.max(1) as f64;
-    let all = num_rows as f64;
-    let mut rows = vec![num_rows];
-    for i in 0..MAX_LINES {
-        let w = i as f64 / MAX_LINES as f64;
-        let geometric = start * (all / start).powf(w);
-        let quadratic = start + (all - start) * w * w;
-        rows.push(column.values[column.value_at((0.3 * geometric + 0.7 * quadratic) as usize)].1);
-    }
-    rows.sort_unstable();
-    rows.dedup();
-    rows.iter()
-        .map(|&r| Line {
-            rows: r as u64,
-            groups: [0; N],
-        })
-        .collect()
+// ---------------------------------------------------------------- build
+
+/// A query that the build asks itself, with its true answer.
+struct TestQuery {
+    x: u32,
+    y: u64,
+    answer: u32,
+    weight: f64,
 }
 
-/// `keep` evenly spread positions out of `count`, always with the first and the last one.
-fn thin_out(count: usize, keep: usize) -> Vec<usize> {
-    if count <= keep {
-        return (0..count).collect();
-    }
-    (0..keep).map(|i| i * (count - 1) / (keep - 1)).collect()
+/// What the grid of one (group, sum) can use, for every filter column.
+#[derive(Default)]
+struct Candidates {
+    /// Marks as `sum_code`, descending, and how much each one is worth.
+    marks: Vec<u32>,
+    weights: Vec<f64>,
+    /// [filter]: `count_code` of the groups above every mark, for every line.
+    counts: [Vec<u32>; N],
+    tests: [Vec<TestQuery>; N],
 }
 
-/// Maps sums to their place in the pool (descending sums).
-fn pool_scale(pool: &[u64], error: f64) -> Vec<(u64, u64)> {
-    let Some(&largest) = pool.first() else {
-        return Vec::new();
-    };
-    let mut points = vec![(largest + 1, 0)];
-    let mut place = 0;
-    for (i, &sum) in pool.iter().enumerate() {
-        if pool.get(i + 1) == Some(&sum) {
+/// The columns in the form the build needs.
+struct Input {
+    /// [column]: the rows, largest value first.
+    order: [Vec<u32>; N],
+    /// [column]: the number of the group (value) of every row.
+    group_index: [Vec<u32>; N],
+    /// [filter][group]: the positions in `order[filter]` where a new group appears.
+    first_rows: Vec<Vec<u32>>,
+}
+
+impl Input {
+    fn new(table: &Table, stats: &mut Statistics) -> Self {
+        let num_rows = table.num_rows();
+        let mut order: [Vec<u32>; N] = Default::default();
+        let mut group_index: [Vec<u32>; N] = Default::default();
+        for col in 0..N {
+            let column = table.columns[col];
+            let mut keys: Vec<u64> = column
+                .iter()
+                .zip(0u64..)
+                .map(|(&value, row)| (!value as u64) << 32 | row)
+                .collect();
+            keys.sort_unstable();
+            order[col] = keys.iter().map(|&key| key as u32).collect();
+            group_index[col] = vec![0; num_rows];
+            stats.min[col] = column[order[col][num_rows - 1] as usize];
+            for (i, &row) in order[col].iter().enumerate() {
+                let value = column[row as usize];
+                if i == 0 || value != column[order[col][i - 1] as usize] {
+                    stats.distinct_count[col] += 1;
+                    stats.distinct_values[col].push(value);
+                    stats.row_counts[col].push(0);
+                }
+                *stats.row_counts[col].last_mut().unwrap() = i as u32 + 1;
+                group_index[col][row as usize] = stats.distinct_count[col] - 1;
+            }
+        }
+        let mut first_rows = Vec::new();
+        for filter in 0..N {
+            for group in 0..N {
+                let mut seen = vec![false; stats.distinct_count[group] as usize];
+                let mut firsts = Vec::new();
+                for (i, &row) in order[filter].iter().enumerate() {
+                    let index = group_index[group][row as usize] as usize;
+                    if !seen[index] {
+                        seen[index] = true;
+                        firsts.push(i as u32);
+                    }
+                }
+                first_rows.push(firsts);
+            }
+        }
+        Input {
+            order,
+            group_index,
+            first_rows,
+        }
+    }
+}
+
+/// How much a range of positions `from..to` of `total` is worth: marks get denser towards small
+/// values, where a narrow answer has the most score at stake.
+fn share(from: f64, to: f64, total: f64) -> f64 {
+    (to / total).sqrt() - (from / total).sqrt()
+}
+
+/// At most `max_marks` positions that split the weights into parts of about equal total weight.
+fn pick_marks(weights: &[f64], max_marks: usize) -> Vec<usize> {
+    let mut best = Vec::new();
+    let (mut too_small, mut large_enough) = (0.0, 2.0 * weights.iter().sum::<f64>());
+    for _ in 0..20 {
+        let step = (too_small + large_enough) / 2.0;
+        let mut marks = Vec::new();
+        let mut sum = 0.0;
+        for (i, &weight) in weights.iter().enumerate() {
+            sum += weight;
+            if weight > 0.0 && sum >= step {
+                marks.push(i);
+                sum = 0.0;
+            }
+        }
+        if marks.len() > max_marks {
+            too_small = step;
+        } else {
+            large_enough = step;
+            best = marks;
+        }
+    }
+    best
+}
+
+/// Running sums of the groups while rows are added in the order of a filter column.
+struct Running {
+    sums: Vec<u64>,
+    /// Number of groups for every sum code (the entry of code 0 is never read).
+    groups_with: Vec<i32>,
+    max_code: u32,
+    /// Groups with a sum above 0.
+    groups: u32,
+    /// Rows added so far.
+    done: usize,
+}
+
+impl Running {
+    fn advance(&mut self, end: usize, order: &[u32], index: &[u32], values: &[u32]) {
+        while self.done < end {
+            let row = order[self.done] as usize;
+            let total = &mut self.sums[index[row] as usize];
+            self.groups += (*total == 0 && values[row] > 0) as u32;
+            self.groups_with[sum_code(*total) as usize] -= 1;
+            *total += values[row] as u64;
+            let code = sum_code(*total);
+            self.groups_with[code as usize] += 1;
+            self.max_code = self.max_code.max(code);
+            self.done += 1;
+        }
+    }
+
+    /// Number of groups with a sum code above `code`, for every code up to `max_code`.
+    fn groups_above(&self, line: &mut [u32]) {
+        let mut count = 0;
+        for code in (1..=self.max_code as usize).rev() {
+            line[code] = count;
+            count += self.groups_with[code] as u32;
+        }
+        line[0] = count;
+    }
+}
+
+struct Builder<'a> {
+    table: &'a Table<'a>,
+    input: Input,
+    stats: Statistics,
+    /// [filter]: how many rows of `order` belong to every line; the last line has all rows.
+    line_ends: [Vec<usize>; N],
+    /// [filter]: rows where test queries are asked, between the lines.
+    test_ends: [Vec<usize>; N],
+    /// [group][sum]
+    candidates: Vec<Candidates>,
+}
+
+impl<'a> Builder<'a> {
+    fn new(table: &'a Table<'a>) -> Self {
+        let mut stats = Statistics {
+            num_rows: table.num_rows() as u32,
+            max_chunks: UNIQUE_CHUNKS as u32,
+            ..Default::default()
+        };
+        let input = Input::new(table, &mut stats);
+        stats.resize();
+        let mut builder = Builder {
+            table,
+            input,
+            stats,
+            line_ends: Default::default(),
+            test_ends: Default::default(),
+            candidates: Vec::new(),
+        };
+        builder.add_lines();
+        builder.add_test_ends();
+        builder.candidates = (0..N * N)
+            .map(|i| builder.find_candidates(i / N, i % N))
+            .collect();
+        builder
+    }
+
+    /// The x marks that split the rows evenly in the `share` sense, and the groups of every line.
+    fn add_lines(&mut self) {
+        let num_rows = self.table.num_rows();
+        for filter in 0..N {
+            let column = self.table.columns[filter];
+            let order = &self.input.order[filter];
+            let mut weights = vec![0.0; num_rows]; // a mark at i keeps the rows before i
+            let mut last = 0;
+            for i in 1..num_rows {
+                if column[order[i] as usize] != column[order[i - 1] as usize] {
+                    weights[i] = share(last as f64, i as f64, num_rows as f64);
+                    last = i;
+                }
+            }
+            let mut ends = pick_marks(&weights, NUM_LINES);
+            for &end in &ends {
+                // Just below the smallest value that passes: a query for that value hits the mark.
+                self.stats.x_marks[filter].push(column[order[end - 1] as usize] - 1);
+            }
+            ends.push(num_rows);
+            for group in 0..N {
+                let firsts = &self.input.first_rows[pair(filter, group)];
+                let groups = ends
+                    .iter()
+                    .map(|&end| firsts.partition_point(|&row| (row as usize) < end) as u32);
+                self.stats.line_groups[pair(filter, group)] = groups.collect();
+            }
+            self.line_ends[filter] = ends;
+        }
+    }
+
+    /// Rows where the build asks test queries: some inside every line.
+    fn add_test_ends(&mut self) {
+        for filter in 0..N {
+            let column = self.table.columns[filter];
+            let order = &self.input.order[filter];
+            let mut start = 0;
+            for &end in &self.line_ends[filter] {
+                for test in 0..TRAIN_X {
+                    let mut row = start + (end - start) * (2 * test + 1) / (2 * TRAIN_X);
+                    // Only the rows before this one pass, so go to the first row with its value.
+                    while row > 0 && column[order[row] as usize] == column[order[row - 1] as usize]
+                    {
+                        row -= 1;
+                    }
+                    if row > 0 {
+                        self.test_ends[filter].push(row);
+                    }
+                }
+                start = end;
+            }
+        }
+    }
+
+    /// For one (group, sum): the number of groups above every y code on every line, which
+    /// y marks are worth storing, and test queries with their true answers.
+    fn find_candidates(&self, group: usize, sum: usize) -> Candidates {
+        let (table, input) = (self.table, &self.input);
+        let index = &input.group_index[group];
+        let values = table.columns[sum];
+        let num_groups = self.stats.distinct_count[group] as usize;
+        let mut sums = vec![0u64; num_groups];
+        for (&g, &value) in index.iter().zip(values) {
+            sums[g as usize] += value as u64;
+        }
+        let num_codes = sum_code(*sums.iter().max().unwrap()) as usize + 1;
+        let roots: Vec<f64> = (0..=num_groups).map(|i| (i as f64).sqrt()).collect();
+
+        let mut result = Candidates::default();
+        let mut above: [Vec<u32>; N] = Default::default();
+        let mut code_weights = vec![0.0; num_codes]; // from the largest code down
+        for filter in 0..N {
+            let order = &input.order[filter];
+            let column = table.columns[filter];
+            let lines = &self.line_ends[filter];
+            above[filter] = vec![0; lines.len() * num_codes];
+            let mut running = Running {
+                sums: vec![0; num_groups],
+                groups_with: vec![0; num_codes],
+                max_code: 0,
+                groups: 0,
+                done: 0,
+            };
+            let (mut test, mut line_start) = (0, 0);
+            for (i, &end) in lines.iter().enumerate() {
+                // Test queries before the end of the line; the last one lies exactly on the x mark.
+                loop {
+                    let tests = &self.test_ends[filter];
+                    let on_line = test == tests.len() || tests[test] >= end;
+                    let stop = if on_line { end } else { tests[test] };
+                    test += !on_line as usize;
+                    running.advance(stop, order, index, values);
+                    let smallest = column[order[stop - 1] as usize]; // the smallest that passes
+                    if smallest > 0 {
+                        let weight = (end - line_start) as f64;
+                        result.tests[filter].extend(test_queries(&running, smallest, weight));
+                    }
+                    if on_line {
+                        break;
+                    }
+                }
+                line_start = end;
+                let line = &mut above[filter][i * num_codes..(i + 1) * num_codes];
+                running.groups_above(line);
+                for code in 1..=running.max_code as usize {
+                    if running.groups_with[code] > 0 {
+                        let drop = roots[line[code - 1] as usize] - roots[line[code] as usize];
+                        code_weights[num_codes - 1 - code] += drop / roots[line[0] as usize];
+                    }
+                }
+            }
+        }
+
+        let mut next = 0;
+        for mark in pick_marks(&code_weights, MAX_MARKS) {
+            result.marks.push((num_codes - 1 - mark) as u32);
+            result.weights.push(code_weights[next..=mark].iter().sum());
+            next = mark + 1;
+        }
+        for filter in 0..N {
+            for line in above[filter].chunks(num_codes) {
+                for &mark in &result.marks {
+                    result.counts[filter].push(count_code(line[mark as usize]));
+                }
+            }
+        }
+        result
+    }
+
+    /// Chooses the chunks of every pair for `max_chunks`.
+    fn add_chunks(&mut self, max_chunks: usize) {
+        self.stats.max_chunks = max_chunks as u32;
+        for filter in 0..N {
+            for group in 0..N {
+                let groups = self.stats.distinct_count[group] as f64;
+                let size = self.stats.num_chunks(group);
+                let firsts = &self.input.first_rows[pair(filter, group)];
+                let column = self.table.columns[filter];
+                self.stats.chunks[pair(filter, group)] = (0..size)
+                    .map(|k| {
+                        let first = firsts[position(k as f64, groups, size as f64) as usize];
+                        column[self.input.order[filter][first as usize] as usize]
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    /// Stores the y marks and counts of a grid with about `size` y marks per pair.
+    fn fill_grid(&mut self, size: usize) {
+        for group in 0..N {
+            for sum in 0..N {
+                let from = &self.candidates[group * N + sum];
+                // Summing the group column itself is an unlikely query.
+                let mut size = if group == sum { size * 7 / 20 } else { size };
+                if self.stats.distinct_count[group] as usize > MANY_GROUPS {
+                    size = size * 7 / 10;
+                }
+                let mut picked = pick_marks(&from.weights, size.max(1));
+                picked.reverse();
+                self.stats.y_marks[group * N + sum] =
+                    picked.iter().map(|&mark| from.marks[mark]).collect();
+                for filter in 0..N {
+                    let step = line_step(filter, group);
+                    let num_lines = self.stats.line_groups[pair(filter, group)].len();
+                    let mut counts = Vec::new();
+                    // Start so that the last line, which has all rows, is stored.
+                    for line in ((num_lines - 1) % step..num_lines).step_by(step) {
+                        for &mark in &picked {
+                            counts.push(from.counts[filter][line * from.marks.len() + mark]);
+                        }
+                    }
+                    self.stats.grid[triple(filter, group, sum)] = counts;
+                }
+            }
+        }
+    }
+
+    /// The largest number of y marks whose statistics still fit.
+    fn largest_grid(&mut self, limit: usize) -> usize {
+        let (mut fits, mut too_large) = (0, MAX_MARKS + 1);
+        while too_large - fits > 1 {
+            // A large grid is slow to try and rarely fits, so start small.
+            let size = ((fits + too_large) / 2).min((2 * fits).max(16));
+            self.fill_grid(size);
+            if encode(&mut self.stats).len() <= limit {
+                fits = size;
+            } else {
+                too_large = size;
+            }
+        }
+        fits
+    }
+
+    /// For every (filter, group, sum) and for x on or between lines: the levels with the best
+    /// score on the test queries.
+    fn fit_windows(&mut self) {
+        let mut windows = vec![[0; 2]; N * N * N * 2];
+        for filter in 0..N {
+            for group in 0..N {
+                for sum in 0..N {
+                    for on_line in [false, true] {
+                        let tests = &self.candidates[group * N + sum].tests[filter];
+                        windows[window_index(filter, group, sum, on_line)] =
+                            self.fit_window(tests, (filter, group, sum), on_line);
+                    }
+                }
+            }
+        }
+        self.stats.windows = windows;
+    }
+
+    fn fit_window(
+        &self,
+        tests: &[TestQuery],
+        (filter, group, sum): (usize, usize, usize),
+        on_line: bool,
+    ) -> [u8; 2] {
+        // Queries that estimate answers by the range alone are not part of the fit.
+        let real = |test: &&TestQuery| test.y >= (self.stats.min[sum] as u64).max(1);
+        let tests: Vec<&TestQuery> = tests
+            .iter()
+            .filter(real)
+            .filter(|test| self.stats.on_line(filter, group, test.x) == on_line)
+            .collect();
+        // Use at most MAX_TESTS of them, evenly spread; each stands for the ones it replaces.
+        let stride = (tests.len() as f64 / MAX_TESTS as f64).max(1.0);
+        let chosen: Vec<(Range, f64, f64)> = (0..)
+            .map(|k| (k as f64 * stride) as usize)
+            .take_while(|&i| i < tests.len())
+            .map(|i| {
+                let test = tests[i];
+                let query = Query {
+                    filter_column: filter,
+                    group_column: group,
+                    sum_column: sum,
+                    filter_constant: test.x,
+                    having_constant: test.y,
+                };
+                (
+                    self.stats.find_range(&query),
+                    test.answer as f64,
+                    test.weight * stride,
+                )
+            })
+            .collect();
+
+        let score = |window: [u8; 2]| -> f64 {
+            let total = chosen.iter();
+            total
+                .map(|(range, answer, weight)| {
+                    weight * contest_score(*answer, apply_window(range, window), MISS_PENALTY)
+                })
+                .sum()
+        };
+        let mut best = ([0, 0], f64::MIN);
+        for below in 0..WINDOW_LEVELS {
+            for above in 0..WINDOW_LEVELS {
+                let value = score([below, above]);
+                if value > best.1 {
+                    best = ([below, above], value);
+                }
+            }
+        }
+        best.0
+    }
+}
+
+/// Test queries with the groups above every y that is the sum of a group (from the largest
+/// one down, about TRAIN_Y of them); x is the value just below the smallest one that passes.
+fn test_queries(running: &Running, smallest: u32, line_weight: f64) -> Vec<TestQuery> {
+    let mut tests = Vec::new();
+    let groups = running.groups as f64;
+    let step = (groups / TRAIN_Y).max(1.0);
+    let mut wanted = step / 2.0;
+    let mut count = 0u32;
+    for code in (1..=running.max_code as usize).rev() {
+        if count >= running.groups {
+            break;
+        }
+        count += running.groups_with[code] as u32;
+        if count as f64 <= wanted {
             continue;
         }
-        // A frequent sum is a jump, so the place stays constant until just above it.
-        if points[points.len() - 1].0 > sum + 1 {
-            points.push((sum + 1, place));
-        }
-        place = (i as u64 + 1) * UNITS / pool.len() as u64;
-        points.push((sum, place));
+        let hits = ((count as f64 - wanted) / step).floor() + 1.0;
+        wanted += hits * step;
+        // Like the sample queries: x + 1 is a value of the column and y + 1 is the sum of a group.
+        tests.push(TestQuery {
+            x: smallest - 1,
+            y: smallest_sum(code as u32) - 1,
+            answer: count,
+            weight: hits * step / groups * line_weight,
+        });
     }
-    fit_segments(&points, 0.0, error)
+    tests
 }
 
 fn encode(statistics: &mut Statistics) -> Vec<u8> {
@@ -1475,59 +1321,43 @@ pub fn build_statistics(table: &Table, statistics: &mut [u8]) {
     if table.num_rows() == 0 {
         return; // all zero: no rows
     }
-    let builder = Builder::new(table);
-    for row_error in ROW_ERRORS {
-        let counts = builder.counts(row_error);
-        let mut best: Option<(f64, Vec<u8>)> = None;
-        for precision in PRECISIONS {
-            // The largest grid that fits at this precision.
-            let fitting = GRIDS.iter().find_map(|&grid| {
-                let mut candidate = builder.add_surfaces(&counts, grid, precision);
-                (encode(&mut candidate).len() + WINDOW_BYTES <= statistics.len())
-                    .then_some(candidate)
-            });
-            let Some(mut candidate) = fitting else {
-                continue;
-            };
-            let score = builder.fit_windows(&mut candidate);
-            let bytes = encode(&mut candidate);
-            if bytes.len() <= statistics.len() && best.as_ref().is_none_or(|b| score > b.0) {
-                best = Some((score, bytes));
-            }
+    let limit = statistics.len() - SAFETY_BYTES;
+    let mut builder = Builder::new(table);
+
+    // The largest grid that fits; fewer chunks if they leave no room for a useful grid.
+    let mut max_chunks = UNIQUE_CHUNKS;
+    loop {
+        builder.add_chunks(max_chunks);
+        let size = builder.largest_grid(limit);
+        builder.fill_grid(size); // the last size that was tried may not be the one that fits
+        if size >= MIN_MARKS || max_chunks <= 10 {
+            break;
         }
-        if let Some((_, bytes)) = best {
-            statistics[..bytes.len()].copy_from_slice(&bytes);
-            return;
-        }
+        max_chunks /= 2;
+    }
+    builder.fit_windows();
+
+    let bytes = encode(&mut builder.stats);
+    if bytes.len() <= statistics.len() {
+        statistics[..bytes.len()].copy_from_slice(&bytes);
     }
 }
 
 pub fn estimate(statistics: &[u8], query: &Query) -> (u64, u64) {
-    let mut decoded = Statistics::default();
-    decoded.transfer(&mut Decoder::new(statistics));
-    if decoded.num_rows == 0 {
+    let mut stats = Statistics::default();
+    stats.transfer(&mut Decoder::new(statistics));
+    if stats.num_rows == 0 {
         return (0, 0);
     }
     let (filter, group, sum) = (query.filter_column, query.group_column, query.sum_column);
-    let (x, y) = (query.filter_constant, query.having_constant);
-    let only_count = y == 0 && !decoded.has_zero[sum];
-
-    let head = &decoded.heads[filter];
-    if head.last().is_some_and(|row| x >= row.values[filter]) {
-        let kept = head.partition_point(|row| row.values[filter] > x);
-        let sums = head_sums(&head[..kept], filter, group, sum);
-        let lower = sums.iter().filter(|s| only_count || s.0 > y).count() as u64;
-        let upper = sums.iter().filter(|s| only_count || s.1 > y).count() as u64;
-        return (lower, upper);
+    let range = stats.find_range(query);
+    // Every sum passes, or the query has no real HAVING: the guaranteed range is already narrow.
+    if query.having_constant < (stats.min[sum] as u64).max(1) {
+        return (range.lower as u64, range.upper as u64);
     }
-    let rows = decoded.rows(filter, x);
-    let groups = decoded.groups(filter, group, rows);
-    if only_count || groups.upper == 0 {
-        return (groups.lower, groups.upper);
-    }
-    let surface = Surface::new(&decoded, filter, group, sum);
+    let on_line = stats.on_line(filter, group, query.filter_constant);
     apply_window(
-        surface.estimate(rows, groups, y),
-        decoded.windows[triple(filter, group, sum)],
+        &range,
+        stats.windows[window_index(filter, group, sum, on_line)],
     )
 }
